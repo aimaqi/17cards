@@ -21,6 +21,8 @@ if(NOT pybind11_rc EQUAL 0)
 endif()
 find_package(pybind11 CONFIG REQUIRED)
 
+find_package(Threads REQUIRED)
+
 pybind11_add_module(_ddz_cpp MODULE
   cpp/cards.cc
   cpp/moves.cc
@@ -30,8 +32,6 @@ pybind11_add_module(_ddz_cpp MODULE
   cpp/env_pool.cc
   cpp/bindings.cc
 )
-
-find_package(Threads REQUIRED)
 target_link_libraries(_ddz_cpp PRIVATE Threads::Threads)
 
 target_include_directories(_ddz_cpp PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/cpp")
@@ -42,7 +42,30 @@ target_compile_options(_ddz_cpp PRIVATE
   -Wno-unused-parameter
   -march=native
 )
-
 set_target_properties(_ddz_cpp PROPERTIES
+  LIBRARY_OUTPUT_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}/ddz"
+)
+
+pybind11_add_module(_ddz_search_cpp MODULE
+  cpp/cards.cc
+  cpp/moves.cc
+  cpp/auction.cc
+  cpp/score.cc
+  cpp/table.cc
+  cpp/belief_dp.cc
+  cpp/alphabeta.cc
+  cpp/batched_rollout.cc
+  cpp/search_bindings.cc
+)
+target_link_libraries(_ddz_search_cpp PRIVATE Threads::Threads)
+target_include_directories(_ddz_search_cpp PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/cpp")
+target_compile_options(_ddz_search_cpp PRIVATE
+  -O3
+  -Wall
+  -Wextra
+  -Wno-unused-parameter
+  -march=native
+)
+set_target_properties(_ddz_search_cpp PROPERTIES
   LIBRARY_OUTPUT_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}/ddz"
 )
