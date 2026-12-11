@@ -1,4 +1,5 @@
 #include "ddz_core.h"
+#include "env_pool.h"
 
 #include <pybind11/numpy.h>
 #include <pybind11/pybind11.h>
@@ -233,4 +234,172 @@ PYBIND11_MODULE(_ddz_cpp, m) {
         .def("double_states", &Table::double_states)
         .def("double_mults", &Table::double_mults)
         .def("last_reward", &Table::last_reward);
+
+    // ============================================================
+    // Multithreaded C++17 EnvPool bindings (SPEC v1.2 Section 4.1)
+    // ============================================================
+    py::class_<EpisodeSpec>(m, "EpisodeSpec")
+        .def(py::init<>())
+        .def(py::init([](int64_t episode_id, uint64_t seed, const std::string& rule_id,
+                         std::array<int32_t, 3> seat_policy) {
+                 EpisodeSpec s{};
+                 s.episode_id = episode_id;
+                 s.seed = seed;
+                 s.rule_id = rule_id;
+                 s.seat_policy = seat_policy;
+                 return s;
+             }),
+             py::arg("episode_id"), py::arg("seed"), py::arg("rule_id"),
+             py::arg("seat_policy") = std::array<int32_t, 3>{0, 0, 0})
+        .def_readwrite("episode_id", &EpisodeSpec::episode_id)
+        .def_readwrite("seed", &EpisodeSpec::seed)
+        .def_readwrite("rule_id", &EpisodeSpec::rule_id)
+        .def_readwrite("seat_policy", &EpisodeSpec::seat_policy);
+
+    py::class_<EnvPool>(m, "EnvPool")
+        .def(py::init<int, int, bool>(),
+             py::arg("num_threads") = 12,
+             py::arg("envs_per_thread") = 32,
+             py::arg("pin_cores") = true)
+        .def("reset_generation", &EnvPool::reset_generation,
+             py::call_guard<py::gil_scoped_release>())
+        .def("is_done", &EnvPool::is_done)
+        .def("active_count", &EnvPool::active_count)
+        .def("completed_count", &EnvPool::completed_count)
+        .def("total_planned", &EnvPool::total_planned)
+        .def("gather_batches",
+             [](EnvPool& self, bool full_history, int hist_cap) {
+                 std::vector<PolicyBatch> batches;
+                 {
+                     py::gil_scoped_release rel;
+                     batches = self.gather_batches(full_history, hist_cap);
+                 }
+                 py::list result;
+                 for (auto& b : batches) {
+                     py::ssize_t B = b.num_states;
+                     py::ssize_t H = b.hist_len;
+                     py::ssize_t A = b.total_actions;
+
+                     py::array_t<int32_t> slot_ids({B});
+                     py::array_t<int32_t> seats({B});
+                     py::array_t<uint8_t> cards({B, static_cast<py::ssize_t>(CARDS_PLANES),
+                                                 static_cast<py::ssize_t>(NUM_RANKS)});
+                     py::array_t<uint8_t> pub({B, static_cast<py::ssize_t>(PUBLIC_BYTES)});
+                     py::array_t<uint8_t> hist({B, H, static_cast<py::ssize_t>(HIST_EVENT_BYTES)});
+                     py::array_t<bool> mask({B, H});
+                     py::array_t<uint8_t> legal_rec({A, static_cast<py::ssize_t>(ACTION_REC_BYTES)});
+                     py::array_t<int32_t> offsets({B + 1});
+
+                     std::memcpy(slot_ids.mutable_data(), b.slot_ids.data(), b.slot_ids.size() * sizeof(int32_t));
+                     std::memcpy(seats.mutable_data(), b.seats.data(), b.seats.size() * sizeof(int32_t));
+                     std::memcpy(cards.mutable_data(), b.cards.data(), b.cards.size());
+                     std::memcpy(pub.mutable_data(), b.pub.data(), b.pub.size());
+                     std::memcpy(hist.mutable_data(), b.hist.data(), b.hist.size());
+                     std::memcpy(mask.mutable_data(), b.mask.data(), b.mask.size());
+                     std::memcpy(legal_rec.mutable_data(), b.legal_rec.data(), b.legal_rec.size());
+                     std::memcpy(offsets.mutable_data(), b.offsets.data(), b.offsets.size() * sizeof(int32_t));
+
+                     py::dict d;
+                     d["policy_id"] = b.policy_id;
+                     d["slot_ids"] = slot_ids;
+                     d["seats"] = seats;
+                     d["cards"] = cards;
+                     d["public"] = pub;
+                     d["hist"] = hist;
+                     d["mask"] = mask;
+                     d["legal_rec"] = legal_rec;
+                     d["offsets"] = offsets;
+                     result.append(std::move(d));
+                 }
+                 return result;
+             },
+             py::arg("full_history") = true, py::arg("hist_cap") = 16)
+        .def("step_batches",
+             [](EnvPool& self,
+                const py::array_t<int32_t, py::array::c_style | py::array::forcecast>& slot_ids,
+                const py::array_t<int32_t, py::array::c_style | py::array::forcecast>& seats,
+                const py::array_t<int32_t, py::array::c_style | py::array::forcecast>& picks,
+                const py::array_t<float, py::array::c_style | py::array::forcecast>& logps) {
+                 std::vector<int32_t> v_slot(slot_ids.data(), slot_ids.data() + slot_ids.size());
+                 std::vector<int32_t> v_seat(seats.data(), seats.data() + seats.size());
+                 std::vector<int32_t> v_pick(picks.data(), picks.data() + picks.size());
+                 std::vector<float> v_lp(logps.data(), logps.data() + logps.size());
+                 py::gil_scoped_release rel;
+                 self.step_batches(v_slot, v_seat, v_pick, v_lp);
+             })
+        .def("build_train_batch",
+             [](EnvPool& self, bool full_history, int hist_cap, bool redeal_zero_bootstrap) {
+                 TrainBatchData tb;
+                 {
+                     py::gil_scoped_release rel;
+                     tb = self.build_train_batch(full_history, hist_cap, redeal_zero_bootstrap);
+                 }
+                 py::ssize_t N = tb.num_rows;
+                 py::ssize_t H = tb.hist_len;
+                 py::ssize_t A = tb.total_actions;
+
+                 py::array_t<uint8_t> cards({N, static_cast<py::ssize_t>(CARDS_PLANES),
+                                             static_cast<py::ssize_t>(NUM_RANKS)});
+                 py::array_t<uint8_t> pub({N, static_cast<py::ssize_t>(PUBLIC_BYTES)});
+                 py::array_t<uint8_t> hist({N, H, static_cast<py::ssize_t>(HIST_EVENT_BYTES)});
+                 py::array_t<bool> mask({N, H});
+                 py::array_t<uint8_t> priv({N, static_cast<py::ssize_t>(3),
+                                            static_cast<py::ssize_t>(NUM_RANKS)});
+                 py::array_t<uint8_t> bt({N, static_cast<py::ssize_t>(NUM_RANKS),
+                                          static_cast<py::ssize_t>(3)});
+                 py::array_t<uint8_t> legal_rec({A, static_cast<py::ssize_t>(ACTION_REC_BYTES)});
+                 py::array_t<int32_t> offsets({N + 1});
+                 py::array_t<int32_t> picks({N});
+                 py::array_t<float> old_logp({N});
+                 py::array_t<int64_t> targets({N});
+                 py::array_t<uint8_t> seats({N});
+                 py::array_t<int64_t> episode_ids({N});
+                 py::array_t<uint32_t> redeal_idxs({N});
+
+                 if (N > 0) {
+                     std::memcpy(cards.mutable_data(), tb.cards.data(), tb.cards.size());
+                     std::memcpy(pub.mutable_data(), tb.pub.data(), tb.pub.size());
+                     std::memcpy(hist.mutable_data(), tb.hist.data(), tb.hist.size());
+                     std::memcpy(mask.mutable_data(), tb.mask.data(), tb.mask.size());
+                     std::memcpy(priv.mutable_data(), tb.priv.data(), tb.priv.size());
+                     std::memcpy(bt.mutable_data(), tb.belief_targets.data(), tb.belief_targets.size());
+                     std::memcpy(picks.mutable_data(), tb.picks.data(), tb.picks.size() * sizeof(int32_t));
+                     std::memcpy(old_logp.mutable_data(), tb.old_logp.data(), tb.old_logp.size() * sizeof(float));
+                     std::memcpy(targets.mutable_data(), tb.targets.data(), tb.targets.size() * sizeof(int64_t));
+                     std::memcpy(seats.mutable_data(), tb.seats.data(), tb.seats.size() * sizeof(uint8_t));
+                     std::memcpy(episode_ids.mutable_data(), tb.episode_ids.data(), tb.episode_ids.size() * sizeof(int64_t));
+                     std::memcpy(redeal_idxs.mutable_data(), tb.redeal_idxs.data(), tb.redeal_idxs.size() * sizeof(uint32_t));
+                 }
+                 if (A > 0) {
+                     std::memcpy(legal_rec.mutable_data(), tb.legal_rec.data(), tb.legal_rec.size());
+                 }
+                 std::memcpy(offsets.mutable_data(), tb.offsets.data(), tb.offsets.size() * sizeof(int32_t));
+
+                 py::dict d;
+                 d["cards"] = cards;
+                 d["public"] = pub;
+                 d["hist"] = hist;
+                 d["mask"] = mask;
+                 d["private"] = priv;
+                 d["belief_targets"] = bt;
+                 d["legal_rec"] = legal_rec;
+                 d["offsets"] = offsets;
+                 d["picks"] = picks;
+                 d["old_logp"] = old_logp;
+                 d["targets"] = targets;
+                 d["seats"] = seats;
+                 d["episode_ids"] = episode_ids;
+                 d["redeal_idxs"] = redeal_idxs;
+                 d["num_episodes"] = tb.num_episodes;
+                 d["num_liveness_faults"] = tb.num_liveness_faults;
+                 d["total_redeals"] = tb.total_redeals;
+                 d["total_decisions_all_seats"] = tb.total_decisions_all_seats;
+                 d["total_springs"] = tb.total_springs;
+                 d["total_bombs"] = tb.total_bombs;
+                 d["total_rockets"] = tb.total_rockets;
+                 return d;
+             },
+             py::arg("full_history") = true,
+             py::arg("hist_cap") = 16,
+             py::arg("redeal_zero_bootstrap") = true);
 }

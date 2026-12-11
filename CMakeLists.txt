@@ -27,8 +27,12 @@ pybind11_add_module(_ddz_cpp MODULE
   cpp/auction.cc
   cpp/score.cc
   cpp/table.cc
+  cpp/env_pool.cc
   cpp/bindings.cc
 )
+
+find_package(Threads REQUIRED)
+target_link_libraries(_ddz_cpp PRIVATE Threads::Threads)
 
 target_include_directories(_ddz_cpp PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/cpp")
 target_compile_options(_ddz_cpp PRIVATE
