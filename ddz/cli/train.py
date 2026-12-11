@@ -61,6 +61,7 @@ def train_main(args: argparse.Namespace) -> None:
     model = Model(arch_cfg)
     pcounts = model.count_parameters()
 
+    use_compile = bool(hw.get("compile", False)) and not bool(getattr(args, "no_compile", False))
     learner_cfg = LearnerConfig(
         score_scale=rule.score_scale,
         entropy_coef=float(args.entropy_coef if args.entropy_coef is not None else rule.entropy_coef),
@@ -78,6 +79,7 @@ def train_main(args: argparse.Namespace) -> None:
         weight_decay=float(hw["weight_decay"]),
         grad_clip_norm=float(hw["grad_clip_norm"]),
         use_bf16=(hw.get("precision", "bf16") == "bf16"),
+        use_compile=use_compile,
     )
     learner = Learner(model=model, cfg=learner_cfg, device=device, seed=args.seed + 1)
 
@@ -89,12 +91,14 @@ def train_main(args: argparse.Namespace) -> None:
         pin_cores=bool(hw.get("pin_ccd0", True)),
         device=device,
         use_bf16=learner_cfg.use_bf16,
+        use_compile=use_compile,
         seed=args.seed + 2,
     )
     league = LeaguePool(
         device=device,
         max_recent_anchors=8,
         snapshot_interval=int(args.snapshot_interval),
+        active_anchors_per_gen=int(hw.get("active_anchors_per_gen", 2)),
         seed=args.seed + 3,
     )
 
@@ -109,6 +113,8 @@ def train_main(args: argparse.Namespace) -> None:
 
     if args.resume:
         ckpt = load_checkpoint(Path(args.resume), learner, load_optimizer=True)
+        for pg in learner.optimizer.param_groups:
+            pg["lr"] = learner_cfg.lr
         generation = int(ckpt["generation"])
         next_episode_id = int(ckpt["next_episode_id"])
         total_rows = int(ckpt["total_rows"])
@@ -147,9 +153,9 @@ def train_main(args: argparse.Namespace) -> None:
         f"arch={arch_cfg.arch_profile} ({pcounts['total']:,}/{pcounts['deploy']:,}) | device={device}"
     )
     print(
-        f"EnvPool={num_threads}x{envs_per_thread} | c_rule={rule.score_scale} | "
-        f"redeal={rule.redeal_target} | adv_clip={learner_cfg.adv_clip} | "
-        f"target_rows=[{target_rows_min},{target_rows_max}]"
+        f"EnvPool={num_threads}x{envs_per_thread} | compile={learner.use_compile} | "
+        f"c_rule={rule.score_scale} | redeal={rule.redeal_target} | "
+        f"adv_clip={learner_cfg.adv_clip} | target_rows=[{target_rows_min},{target_rows_max}]"
     )
     print("=" * 84, flush=True)
 
@@ -214,7 +220,7 @@ def train_main(args: argparse.Namespace) -> None:
             target_mid = 0.5 * (target_rows_min + target_rows_max)
             if cstats.num_rows < target_rows_min or cstats.num_rows > target_rows_max:
                 new_eps = int(round(target_mid / max(1.0, rows_per_ep)))
-                episodes_per_gen = max(64, min(2048, new_eps))
+                episodes_per_gen = max(64, min(4096, new_eps))
 
         # Add league anchor snapshot on schedule (also at gen 10 so pool activates early)
         if generation == 10 or (generation % league.snapshot_interval == 0):
@@ -362,6 +368,7 @@ def main(argv: Sequence[str] | None = None) -> None:
     parser.add_argument("--resume", type=str, default=None)
     parser.add_argument("--max-gens", type=int, default=0, help="0 = run indefinitely until stopped")
     parser.add_argument("--max-hours", type=float, default=0.0, help="0 = no time limit")
+    parser.add_argument("--no-compile", action="store_true", help="Disable torch.compile fusion")
     parser.add_argument("--seed", type=int, default=2026)
     args = parser.parse_args(argv)
     train_main(args)

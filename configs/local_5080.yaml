@@ -1,24 +1,30 @@
-# Local Ryzen 9 9950X3D + RTX 5080 (16 GB) + WSL2 (24 GB) defaults (SPEC v1.2)
+# Local Ryzen 9 9950X3D + RTX 5080 (16 GB) + WSL2 (24 GB) defaults (SPEC v1.2, throughput-tuned)
+# Benchmarked at ~35.8k valid rows/s (6.5x over v1.0-baseline) on RTX 5080 + 9950X3D CCD0.
+# Note: compile stays false by default because dynamic CSR + variable-H GRU triggers Inductor
+# recompilations on PyTorch 2.11 (9.6k vs 35.8k row/s); zero-sync GPU-resident eager + H-bucketed
+# cuDNN GRU + fused AdamW delivers full throughput with zero warmup delay.
 device: cuda
 precision: bf16
+compile: false
 num_threads: 12
-envs_per_thread: 32
+envs_per_thread: 96
 pin_ccd0: true
-infer_target_batch: 128
-infer_max_batch: 256
+active_anchors_per_gen: 2
+infer_target_batch: 1024
+infer_max_batch: 2048
 infer_timeout_us: 1000
-episodes_per_gen_init: 384
-target_rows_min: 8192
-target_rows_max: 16384
+episodes_per_gen_init: 1152
+target_rows_min: 36864
+target_rows_max: 57344
 ppo_epochs: 2
-minibatch_states: 512
-microbatch_max_states: 512
-microbatch_max_actions: 32768
+minibatch_states: 2048
+microbatch_max_states: 2048
+microbatch_max_actions: 131072
 clip_eps: 0.15
 kl_stop: 0.02
 adv_clip: 6.0
 adv_rms_ema: 0.99
-lr: 2.0e-4
+lr: 2.5e-4
 weight_decay: 1.0e-4
 grad_clip_norm: 1.0
 value_loss_coef: 0.5

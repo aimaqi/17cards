@@ -55,40 +55,48 @@ class PolicyOnly(nn.Module):
         p_feat = expand_public(obs.public, dtype=dtype)
         return self.trunk(torch.cat([c_feat, p_feat, hist_vec], dim=-1))
 
+    def _logits_from_h(
+        self,
+        h: torch.Tensor,
+        cards: torch.Tensor,
+        legal: CSR,
+        owner: torch.Tensor | None = None,
+    ) -> torch.Tensor:
+        from ddz.nn.model import compute_rem_cards
+
+        if owner is None:
+            owner = segment_owner(legal.offsets, total_actions=legal.rec.shape[0])
+        kinds = legal.rec[:, 15].long()
+        is_play = kinds <= 14
+
+        act_feat = expand_actions(legal.rec, dtype=h.dtype)
+        rem_feat = None
+        if self.play_head.use_hand_after:
+            rem_feat = compute_rem_cards(cards, owner, legal.rec[:, :15], dtype=h.dtype, check=False)
+        play_scores = self.play_head(h, owner, act_feat, rem_feat)
+
+        bid_k = (kinds - 15).clamp(0, 5)
+        bid_all = self.bid_head(h)
+        bid_scores = bid_all[owner, bid_k // 2, bid_k % 2]
+        return torch.where(is_play, play_scores, bid_scores)
+
+    def act_logits(
+        self,
+        obs: ActorBatch,
+        legal: CSR,
+        owner: torch.Tensor | None = None,
+    ) -> torch.Tensor:
+        """Fast self-play path skipping belief_head when only action logits are needed."""
+        h = self.encode(obs)
+        return self._logits_from_h(h, obs.cards, legal, owner=owner)
+
     def forward(
         self,
         obs: ActorBatch,
         legal: CSR,
     ) -> Tuple[torch.Tensor, torch.Tensor]:
         """Accepts ONLY (ActorBatch, CSR); returns (logits[A] fp32, belief_logits[B,15,3] fp32)."""
-        from ddz.nn.model import compute_rem_cards
-
         h = self.encode(obs)
-        A = legal.rec.shape[0]
-        owner = segment_owner(legal.offsets)
-        kinds = legal.rec[:, 15].long()
-        is_play = kinds <= 14
-
-        out = torch.empty((A,), device=h.device, dtype=torch.float32)
-
-        if is_play.any():
-            play_idx = is_play.nonzero(as_tuple=False).squeeze(-1)
-            play_owner = owner[play_idx]
-            play_rec = legal.rec[play_idx]
-            act_feat = expand_actions(play_rec, dtype=h.dtype)
-            rem_feat = None
-            if self.play_head.use_hand_after:
-                rem_feat = compute_rem_cards(obs.cards, play_owner, play_rec[:, :15], dtype=h.dtype)
-            out[play_idx] = self.play_head(h, play_owner, act_feat, rem_feat)
-
-        if (~is_play).any():
-            bid_idx = (~is_play).nonzero(as_tuple=False).squeeze(-1)
-            bid_owner = owner[bid_idx]
-            bid_kinds = kinds[bid_idx] - 15
-            stage = bid_kinds // 2
-            col = bid_kinds % 2
-            bid_all = self.bid_head(h)
-            out[bid_idx] = bid_all[bid_owner, stage, col]
-
+        out = self._logits_from_h(h, obs.cards, legal)
         belief_logits = self.belief_head(h)
         return out, belief_logits

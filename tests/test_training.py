@@ -97,3 +97,75 @@ def test_env_pool_heterogeneous_league_and_ppo_closed_loop(tmp_path: Path):
     assert abs(learner2.adv_rms - learner.adv_rms) < 1e-6
     for (k1, v1), (k2, v2) in zip(model.state_dict().items(), model2.state_dict().items()):
         assert k1 == k2 and torch.equal(v1, v2)
+
+
+def test_gpu_csr_slice_and_league_active_anchor_sampling():
+    from ddz.train.learner import _slice_csr_gpu
+
+    device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+    lens = [1, 4, 2, 7, 3, 5]
+    offsets = torch.tensor([0] + [sum(lens[: i + 1]) for i in range(len(lens))], dtype=torch.int64, device=device)
+    total = int(offsets[-1].item())
+    rec = torch.arange(total * 19, dtype=torch.uint8, device=device).reshape(total, 19)
+
+    sub_idx = torch.tensor([3, 0, 5, 2], dtype=torch.int64, device=device)
+    total_a = sum(lens[i] for i in [3, 0, 5, 2])
+    rec_sl, off_sl, owner_sl = _slice_csr_gpu(rec, offsets, sub_idx, total_a)
+
+    expected_off = [0, 7, 8, 13, 15]
+    assert off_sl.cpu().tolist() == expected_off
+    assert owner_sl.shape == (total_a,)
+    for row_i, orig_i in enumerate([3, 0, 5, 2]):
+        s0, e0 = int(offsets[orig_i]), int(offsets[orig_i + 1])
+        s1, e1 = expected_off[row_i], expected_off[row_i + 1]
+        assert torch.equal(rec_sl[s1:e1], rec[s0:e0])
+        assert (owner_sl[s1:e1] == row_i).all()
+
+    # League active_anchors_per_gen=2 must limit each generation to <=2 frozen anchors
+    # while visiting all stored anchors across generations
+    cfg = load_arch_config("small_v1")
+    pol = Model(cfg).export_policy().to(device)
+    league = LeaguePool(device=device, max_recent_anchors=8, active_anchors_per_gen=2, seed=123)
+    for g in range(8):
+        league.add_anchor(pol, generation=g)
+    seen_all: set[int] = set()
+    ep = 1
+    for _ in range(30):
+        plan, ep = league.build_generation_plan(64, "classic_rob_v1", ep)
+        gen_anchors = {p for spec in plan for p in spec.seat_policy if p != 0}
+        assert 1 <= len(gen_anchors) <= 2
+        seen_all.update(gen_anchors)
+    assert len(seen_all) == 8
+
+
+def test_gru_dense_causal_matches_packed_forward_and_backward():
+    import copy
+    import torch.nn.functional as F
+    from torch.nn.utils.rnn import pack_padded_sequence, pad_packed_sequence
+    from ddz.nn.history import GruFullHistory
+
+    torch.manual_seed(42)
+    g_dense = GruFullHistory(128)
+    g_pack = copy.deepcopy(g_dense)
+    x = torch.randn(8, 25, 57)
+    lens = torch.tensor([0, 1, 3, 7, 12, 25, 0, 9])
+    mask = torch.arange(25)[None, :] < lens[:, None]
+
+    y_dense = g_dense(x, mask)
+
+    mask_f = mask.float()
+    y_pack = torch.zeros_like(y_dense)
+    vr = lens > 0
+    sx = F.silu(g_pack.event_proj(x[vr])) * mask_f[vr].unsqueeze(-1)
+    pk = pack_padded_sequence(sx, lens[vr], batch_first=True, enforce_sorted=False)
+    po, hn = g_pack.gru(pk)
+    so, _ = pad_packed_sequence(po, batch_first=True, total_length=25)
+    mh = (so * mask_f[vr].unsqueeze(-1)).sum(1) / lens[vr].float().unsqueeze(-1)
+    y_pack[vr] = torch.cat([hn.squeeze(0), mh], dim=-1)
+
+    assert torch.allclose(y_dense, y_pack, atol=1e-5)
+    w = torch.randn_like(y_dense)
+    (y_dense * w).sum().backward()
+    (y_pack * w).sum().backward()
+    for p1, p2 in zip(g_dense.parameters(), g_pack.parameters()):
+        assert torch.allclose(p1.grad, p2.grad, atol=1e-4)

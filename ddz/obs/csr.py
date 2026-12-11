@@ -6,22 +6,36 @@ from typing import Tuple
 import torch
 
 
-def segment_owner(offsets: torch.Tensor) -> torch.Tensor:
-    """Return int64[A] mapping each CSR action index to its owning state index 0..B-1."""
+def segment_owner(
+    offsets: torch.Tensor,
+    check: bool = False,
+    total_actions: int | None = None,
+) -> torch.Tensor:
+    """Return int64[A] mapping each CSR action index to its owning state index 0..B-1.
+
+    Passing `total_actions=A` avoids PyTorch's internal repeats.sum().item() CUDA sync!
+    """
     lengths = (offsets[1:] - offsets[:-1]).to(torch.int64)
-    if (lengths <= 0).any():
+    if check and (lengths <= 0).any():
         raise ValueError("Every state row in CSR must have at least 1 legal action")
     B = lengths.shape[0]
     return torch.repeat_interleave(
-        torch.arange(B, device=offsets.device, dtype=torch.int64), lengths
+        torch.arange(B, device=offsets.device, dtype=torch.int64),
+        lengths,
+        output_size=total_actions,
     )
 
 
-def segment_log_softmax(logits: torch.Tensor, offsets: torch.Tensor) -> torch.Tensor:
+def segment_log_softmax(
+    logits: torch.Tensor,
+    offsets: torch.Tensor,
+    owner: torch.Tensor | None = None,
+) -> torch.Tensor:
     """Numerically stable FP32 per-segment log-softmax over CSR logits[A]."""
     x = logits.float()
     B = offsets.shape[0] - 1
-    owner = segment_owner(offsets)
+    if owner is None:
+        owner = segment_owner(offsets, total_actions=x.shape[0])
 
     # Segment max via scatter_reduce(amax) — detach since constant shift is invariant
     with torch.no_grad():
@@ -37,12 +51,17 @@ def segment_log_softmax(logits: torch.Tensor, offsets: torch.Tensor) -> torch.Te
     return x - log_denom[owner]
 
 
-def segment_entropy(log_probs: torch.Tensor, offsets: torch.Tensor) -> torch.Tensor:
+def segment_entropy(
+    log_probs: torch.Tensor,
+    offsets: torch.Tensor,
+    owner: torch.Tensor | None = None,
+) -> torch.Tensor:
     """Normalized per-row entropy E_t = -sum(p log p) / log(max(2, K_t)) in FP32 [B]."""
     lp = log_probs.float()
     p = torch.exp(lp)
     B = offsets.shape[0] - 1
-    owner = segment_owner(offsets)
+    if owner is None:
+        owner = segment_owner(offsets, total_actions=lp.shape[0])
 
     # Avoid 0 * (-inf) = NaN for padded/extreme -inf probabilities
     neg_p_lp = torch.where(p > 0.0, -p * lp, torch.zeros_like(lp))
@@ -58,16 +77,17 @@ def segment_sample(
     offsets: torch.Tensor,
     temperature: float = 1.0,
     generator: torch.Generator | None = None,
+    owner: torch.Tensor | None = None,
 ) -> Tuple[torch.Tensor, torch.Tensor]:
     """Sample one local action index per segment via Gumbel-max; return (local_pick[B], logp[B])."""
     if temperature <= 0.0:
         raise ValueError("temperature must be > 0")
-    scaled = logits.float() / float(temperature)
-    log_probs = segment_log_softmax(scaled, offsets)
-
     B = offsets.shape[0] - 1
     A = logits.shape[0]
-    owner = segment_owner(offsets)
+    if owner is None:
+        owner = segment_owner(offsets, total_actions=A)
+    scaled = logits.float() / float(temperature)
+    log_probs = segment_log_softmax(scaled, offsets, owner=owner)
 
     # Gumbel-max trick: argmax_a (log_prob_a + gumbel_a) == exact multinomial sample!
     u = torch.empty(A, device=logits.device, dtype=torch.float32).uniform_(
@@ -89,7 +109,9 @@ def segment_sample(
 
     local_pick = (global_pick - offsets[:-1].to(torch.int64)).to(torch.int32)
     # Behavior log_prob is evaluated at temperature=1 per SPEC Section 1.3
-    true_log_probs = log_probs if temperature == 1.0 else segment_log_softmax(logits.float(), offsets)
+    true_log_probs = (
+        log_probs if temperature == 1.0 else segment_log_softmax(logits.float(), offsets, owner=owner)
+    )
     picked_logp = true_log_probs[global_pick]
     return local_pick, picked_logp
 

@@ -29,6 +29,7 @@ def run_benchmark(args: argparse.Namespace) -> None:
     num_threads = int(args.threads or hw["num_threads"])
     envs_per_thread = int(args.envs_per_thread or hw["envs_per_thread"])
     episodes_per_gen = int(args.episodes or hw["episodes_per_gen_init"])
+    use_compile = bool(hw.get("compile", False)) and not bool(args.no_compile)
 
     model = Model(arch_cfg)
     pcounts = model.count_parameters()
@@ -51,26 +52,40 @@ def run_benchmark(args: argparse.Namespace) -> None:
             weight_decay=float(hw["weight_decay"]),
             grad_clip_norm=float(hw["grad_clip_norm"]),
             use_bf16=(hw.get("precision", "bf16") == "bf16"),
+            use_compile=use_compile,
         ),
         device=device,
     )
+    if args.checkpoint:
+        from ddz.train.checkpoint import load_checkpoint
+
+        load_checkpoint(Path(args.checkpoint), learner, load_optimizer=False)
     collector = Collector(
         num_threads=num_threads,
         envs_per_thread=envs_per_thread,
         pin_cores=bool(hw.get("pin_ccd0", True)),
         device=device,
         use_bf16=(hw.get("precision", "bf16") == "bf16"),
+        use_compile=use_compile,
     )
-    league = LeaguePool(device=device)
+    league = LeaguePool(
+        device=device,
+        max_recent_anchors=8,
+        active_anchors_per_gen=int(hw.get("active_anchors_per_gen", 2)),
+    )
+    if args.with_league:
+        base_pol = learner.publish()
+        for g in range(8):
+            league.add_anchor(base_pol, generation=g)
 
     print("=" * 74)
     print(
         f"DDZ Benchmark | arch={args.arch} ({pcounts['total']:,} train / {pcounts['deploy']:,} deploy) "
-        f"| rule={args.rule} | device={device}"
+        f"| rule={args.rule} | device={device} | compile={learner.use_compile}"
     )
     print(
         f"EnvPool={num_threads} threads x {envs_per_thread} envs = {num_threads * envs_per_thread} slots "
-        f"| episodes/gen={episodes_per_gen} | full_history={arch_cfg.uses_gru}"
+        f"| episodes/gen={episodes_per_gen} | full_history={arch_cfg.uses_gru} | league={len(league.recent_anchors)}"
     )
     print("=" * 74)
 
@@ -78,14 +93,16 @@ def run_benchmark(args: argparse.Namespace) -> None:
         torch.cuda.reset_peak_memory_stats(device)
 
     next_ep = 1
-    # Warmup generation
+    # Warmup generation (triggers torch.compile once before timed window)
+    t_warm0 = time.perf_counter()
     pol = learner.publish()
+    pmap = league.build_policy_map(pol)
     plan, next_ep = league.build_generation_plan(episodes_per_gen, args.rule, next_ep)
-    batch, cstats = collector.collect(plan, {0: pol}, full_history=arch_cfg.uses_gru)
+    batch, cstats = collector.collect(plan, pmap, full_history=arch_cfg.uses_gru)
     _ = learner.update(batch)
     if device.type == "cuda":
         torch.cuda.synchronize()
-    print(f"[Warmup] rows={cstats.num_rows}, collect={cstats.wall_s:.2f}s")
+    print(f"[Warmup] rows={cstats.num_rows}, collect={cstats.wall_s:.2f}s, total={time.perf_counter()-t_warm0:.2f}s")
 
     # Timed benchmark loop
     tot_rows = 0
@@ -105,8 +122,9 @@ def run_benchmark(args: argparse.Namespace) -> None:
     while True:
         gen += 1
         pol = learner.publish()
+        pmap = league.build_policy_map(pol)
         plan, next_ep = league.build_generation_plan(episodes_per_gen, args.rule, next_ep)
-        batch, cstats = collector.collect(plan, {0: pol}, full_history=arch_cfg.uses_gru)
+        batch, cstats = collector.collect(plan, pmap, full_history=arch_cfg.uses_gru)
         tstats = learner.update(batch)
         if device.type == "cuda":
             torch.cuda.synchronize()
@@ -170,6 +188,9 @@ def main(argv: Sequence[str] | None = None) -> None:
     parser.add_argument("--episodes", type=int, default=0)
     parser.add_argument("--gens", type=int, default=5, help="Minimum timed generations")
     parser.add_argument("--seconds", type=float, default=15.0, help="Minimum timed seconds")
+    parser.add_argument("--no-compile", action="store_true")
+    parser.add_argument("--with-league", action="store_true", help="Populate 8 frozen anchors to match live training")
+    parser.add_argument("--checkpoint", type=str, default=None, help="Load model weights from checkpoint for realistic play lengths")
     args = parser.parse_args(argv)
     run_benchmark(args)
 

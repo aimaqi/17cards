@@ -6,7 +6,6 @@ from typing import Tuple
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
-from torch.nn.utils.rnn import pack_padded_sequence, pad_packed_sequence
 
 from ddz.obs.schema import HIST_EVENT_FLOAT_DIM
 
@@ -37,9 +36,6 @@ class Conv16History(nn.Module):
 
         lengths = mask.long().sum(dim=1)  # [B]
         has_any = lengths > 0
-        if not has_any.any():
-            return torch.zeros((B, self.out_dim), device=hist_feat.device, dtype=hist_feat.dtype)
-
         last_idx = (lengths - 1).clamp_min(0)
         batch_idx = torch.arange(B, device=hist_feat.device)
         last_h = x[batch_idx, :, last_idx]  # [B, C]
@@ -122,28 +118,34 @@ class GruFullHistory(nn.Module):
         return new_state, self.summarize(new_state)
 
     def forward(self, hist_feat: torch.Tensor, mask: torch.Tensor) -> torch.Tensor:
-        """Replay full padded prefix: hist_feat [B, H, 57], mask bool [B, H] -> [B, 2*C]."""
+        """Replay full padded prefix: hist_feat [B, H, 57], mask bool [B, H] -> [B, 2*C].
+
+        Runs dense causal cuDNN GRU directly over [B, H, C] without pack_padded_sequence or
+        CPU-GPU sync: since unidirectional GRU is strictly causal, seq_out[i, L_i - 1] and the
+        masked prefix mean match pack_padded_sequence identically in both forward and backward.
+        """
         B, H, _ = hist_feat.shape
+        if H == 0:
+            return torch.zeros((B, self.out_dim), device=hist_feat.device, dtype=hist_feat.dtype)
+
+        # On CUDA eager mode, bucket H to multiples of 32 so cuDNN GRU workspace stays reused
+        # across plies/minibatches instead of fragmenting VRAM across dozens of distinct H values.
+        if hist_feat.is_cuda and not torch.compiler.is_compiling():
+            pad = (-H) & 31
+            if pad:
+                hist_feat = F.pad(hist_feat, (0, 0, 0, pad))
+                mask = F.pad(mask, (0, pad))
+
+        mask_f = mask.to(hist_feat.dtype)
+        x = F.silu(self.event_proj(hist_feat)) * mask_f.unsqueeze(-1)
+        seq_out, _ = self.gru(x)  # [B, H, C]
+
         lengths = mask.long().sum(dim=1)  # [B]
-        valid_rows = lengths > 0
-        out = torch.zeros((B, self.out_dim), device=hist_feat.device, dtype=hist_feat.dtype)
-        if not valid_rows.any():
-            return out
-
-        sel_feat = hist_feat[valid_rows]
-        sel_mask = mask[valid_rows]
-        sel_len = lengths[valid_rows]
-        x = F.silu(self.event_proj(sel_feat)) * sel_mask.to(sel_feat.dtype).unsqueeze(-1)
-
-        packed = pack_padded_sequence(
-            x, sel_len.cpu(), batch_first=True, enforce_sorted=False
+        has_any = (lengths > 0).to(seq_out.dtype).unsqueeze(-1)
+        last_idx = (lengths - 1).clamp_min(0)
+        batch_idx = torch.arange(B, device=seq_out.device)
+        last_h = seq_out[batch_idx, last_idx]  # [B, C]
+        mean_h = (seq_out * mask_f.unsqueeze(-1)).sum(dim=1) / (
+            lengths.clamp_min(1).to(seq_out.dtype).unsqueeze(-1)
         )
-        packed_out, h_n = self.gru(packed)
-        seq_out, _ = pad_packed_sequence(packed_out, batch_first=True, total_length=H)
-
-        last_h = h_n.squeeze(0)  # [B_valid, C], exact hidden at sel_len - 1
-        mean_h = (seq_out * sel_mask.to(seq_out.dtype).unsqueeze(-1)).sum(dim=1) / (
-            sel_len.to(seq_out.dtype).unsqueeze(-1)
-        )
-        out[valid_rows] = torch.cat([last_h, mean_h], dim=-1)
-        return out
+        return torch.cat([last_h, mean_h], dim=-1) * has_any

@@ -29,11 +29,13 @@ class LeaguePool:
         device: torch.device | str = "cuda",
         max_recent_anchors: int = 8,
         snapshot_interval: int = 50,
+        active_anchors_per_gen: int = 2,
         seed: int = 4242,
     ) -> None:
         self.device = torch.device(device)
         self.max_recent_anchors = int(max_recent_anchors)
         self.snapshot_interval = int(snapshot_interval)
+        self.active_anchors_per_gen = max(1, int(active_anchors_per_gen))
         self._rng = np.random.default_rng(seed)
         self._next_pid = 1
         self.initial_anchor: AnchorEntry | None = None
@@ -66,9 +68,19 @@ class LeaguePool:
         rule_id: str,
         next_episode_id: int,
     ) -> tuple[List[_ddz_cpp.EpisodeSpec], int]:
-        """Build fixed generation episode plan with seat-level frozen opponents (SPEC Section 4.2)."""
+        """Build fixed generation episode plan with seat-level frozen opponents (SPEC Section 4.2).
+
+        To avoid fragmenting every ply across all 8 frozen anchors simultaneously, each generation
+        samples `active_anchors_per_gen` distinct anchors uniformly from the pool; across generations
+        the marginal opponent distribution remains strictly uniform over all stored anchors.
+        """
         use_pool = len(self.recent_anchors) >= 2
-        anchor_pids = [a.policy_id for a in self.recent_anchors]
+        if use_pool:
+            anchor_pids = [a.policy_id for a in self.recent_anchors]
+            k_active = min(self.active_anchors_per_gen, len(anchor_pids))
+            active_pids = self._rng.choice(anchor_pids, size=k_active, replace=False).tolist()
+        else:
+            active_pids = []
 
         plan: List[_ddz_cpp.EpisodeSpec] = []
         ep_id = int(next_episode_id)
@@ -86,7 +98,7 @@ class LeaguePool:
                 if n_frozen > 0:
                     chosen_seats = self._rng.choice(3, size=n_frozen, replace=False)
                     for s in chosen_seats:
-                        seat_pol[int(s)] = int(self._rng.choice(anchor_pids))
+                        seat_pol[int(s)] = int(self._rng.choice(active_pids))
             plan.append(_ddz_cpp.EpisodeSpec(ep_id, seed, rule_id, seat_pol))
             ep_id += 1
         return plan, ep_id

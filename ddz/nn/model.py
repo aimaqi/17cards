@@ -73,10 +73,11 @@ def compute_rem_cards(
     owner: torch.Tensor,
     rec_counts: torch.Tensor,
     dtype: torch.dtype,
+    check: bool = True,
 ) -> torch.Tensor:
-    """Compute remaining hand after playing candidate: cards[owner, 0] - legal_counts, assert >= 0."""
+    """Compute remaining hand after playing candidate: cards[owner, 0] - legal_counts."""
     hand_after_int = cards[owner, 0, :].to(torch.int16) - rec_counts.to(torch.int16)
-    if (hand_after_int < 0).any():
+    if check and (hand_after_int < 0).any():
         raise AssertionError("Negative remaining card count in hand_after computation!")
     return hand_after_int.to(dtype) * 0.25
 
@@ -136,35 +137,35 @@ class Model(nn.Module):
     def belief(self, h: torch.Tensor) -> torch.Tensor:
         return self.belief_head(h)
 
-    def logits(self, h: torch.Tensor, obs: ActorBatch, legal: CSR) -> torch.Tensor:
-        """Compute unified FP32 logits [A] over mixed PLAY and CALL/ROB/DOUBLE CSR candidates."""
-        A = legal.rec.shape[0]
-        owner = segment_owner(legal.offsets)
+    def logits(
+        self,
+        h: torch.Tensor,
+        obs: ActorBatch,
+        legal: CSR,
+        owner: torch.Tensor | None = None,
+    ) -> torch.Tensor:
+        """Compute unified FP32 logits [A] over mixed PLAY and CALL/ROB/DOUBLE CSR candidates.
+
+        Branch-free and zero-GPU-sync so torch.compile fuses the full graph without graph breaks.
+        """
+        if owner is None:
+            owner = segment_owner(legal.offsets, total_actions=legal.rec.shape[0])
         kinds = legal.rec[:, 15].long()
         is_play = kinds <= 14
 
-        out = torch.empty((A,), device=h.device, dtype=torch.float32)
+        act_feat = expand_actions(legal.rec, dtype=h.dtype)
+        rem_feat = None
+        if self.play_head.use_hand_after:
+            rem_feat = compute_rem_cards(
+                obs.cards, owner, legal.rec[:, :15], dtype=h.dtype, check=False
+            )
+        play_scores = self.play_head(h, owner, act_feat, rem_feat)
 
-        if is_play.any():
-            play_idx = is_play.nonzero(as_tuple=False).squeeze(-1)
-            play_owner = owner[play_idx]
-            play_rec = legal.rec[play_idx]
-            act_feat = expand_actions(play_rec, dtype=h.dtype)
-            rem_feat = None
-            if self.play_head.use_hand_after:
-                rem_feat = compute_rem_cards(obs.cards, play_owner, play_rec[:, :15], dtype=h.dtype)
-            out[play_idx] = self.play_head(h, play_owner, act_feat, rem_feat)
+        bid_k = (kinds - 15).clamp(0, 5)
+        bid_all = self.bid_head(h)  # [B, 3, 2] fp32
+        bid_scores = bid_all[owner, bid_k // 2, bid_k % 2]
 
-        if (~is_play).any():
-            bid_idx = (~is_play).nonzero(as_tuple=False).squeeze(-1)
-            bid_owner = owner[bid_idx]
-            bid_kinds = kinds[bid_idx] - 15  # 0..5 -> stage=k//2, col=k%2
-            stage = bid_kinds // 2
-            col = bid_kinds % 2
-            bid_all = self.bid_head(h)  # [B, 3, 2] fp32
-            out[bid_idx] = bid_all[bid_owner, stage, col]
-
-        return out
+        return torch.where(is_play, play_scores, bid_scores)
 
     def value(
         self,
