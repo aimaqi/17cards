@@ -272,6 +272,26 @@ def test_move_generation_edge_cases():
     assert len(f2p) == 1 and f2p[0].counts[2] == 2 and f2p[0].counts[3] == 2
 
 
+def test_advisor_compact_dx_input_and_formatting():
+    from ddz.cli.advisor import _fmt_action, _fmt_hand
+
+    # Compact single-keystroke hand with 0=10, x=小王, d=大王 (case-insensitive)
+    h = parse_cards_text("3345567890jqka2xd")
+    assert int(h.sum()) == 17
+    assert h[7] == 1 and h[13] == 1 and h[14] == 1
+    assert "X" in _fmt_hand(h) and "D" in _fmt_hand(h)
+    assert "SJ" not in _fmt_hand(h) and "BJ" not in _fmt_hand(h)
+
+    rocket_counts = parse_cards_text("dx")
+    raw = _ddz_cpp.generate_legal_play_moves(rocket_counts, bytes(19), True, "classic_rob_v1")
+    rocket = next(
+        Action.from_bytes(raw[i].tobytes())
+        for i in range(raw.shape[0])
+        if Action.from_bytes(raw[i].tobytes()).kind == ActionKind.ROCKET
+    )
+    assert _fmt_action(rocket) == "王炸[X D]"
+
+
 @pytest.mark.parametrize("rule_id", ["dz_fixed_v1", "classic_rob_v1"])
 def test_random_and_heuristic_games_stress(rule_id: str):
     env = Env()

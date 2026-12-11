@@ -8,12 +8,17 @@ import numpy as np
 import torch
 
 from ddz.env.public_tracker import PublicTableTracker
-from ddz.env.rules import RANK_NAMES, parse_cards_text
+from ddz.env.rules import KIND_CN_NAMES, parse_cards_text
 from ddz.env.types import Action, ActionKind, DoubleState, Phase
 from ddz.nn.export import PolicyOnly
 from ddz.nn.model import ArchConfig, Model, load_arch_config
 from ddz.search.deadline import SearchDecision, SearchPolicy, load_search_profile
 from ddz.search.sampler import summarize_belief
+
+# Online advisor compact display: X = 小王, D = 大王
+ADVISOR_RANK_NAMES: Tuple[str, ...] = (
+    "3", "4", "5", "6", "7", "8", "9", "10", "J", "Q", "K", "A", "2", "X", "D"
+)
 
 
 def _fmt_hand(hand: np.ndarray) -> str:
@@ -21,8 +26,21 @@ def _fmt_hand(hand: np.ndarray) -> str:
     for r in range(15):
         c = int(hand[r])
         if c:
-            parts.append(" ".join([RANK_NAMES[r]] * c))
+            parts.append(" ".join([ADVISOR_RANK_NAMES[r]] * c))
     return " | ".join(parts) if parts else "(空)"
+
+
+def _fmt_action(act: Action) -> str:
+    k = int(act.kind)
+    name = KIND_CN_NAMES[k]
+    if k == ActionKind.PASS or k >= ActionKind.NO_CALL:
+        return name
+    parts = []
+    for r in range(15):
+        c = act.raw[r]
+        if c:
+            parts.extend([ADVISOR_RANK_NAMES[r]] * c)
+    return f"{name}[{' '.join(parts)}]"
 
 
 def _seat_name(seat: int, landlord: int) -> str:
@@ -95,7 +113,7 @@ def _print_hud(tracker: PublicTableTracker) -> None:
         else:
             print(
                 f"桌面待压: {_seat_name(tracker.table_owner, tracker.landlord)} -> "
-                f"{tracker.table_action.pretty(cn=True)}"
+                f"{_fmt_action(tracker.table_action)}"
             )
     print(f"你的手牌 ({tracker.hand_sizes[0]}张): {_fmt_hand(tracker.my_hand)}")
     print("=" * 72)
@@ -119,7 +137,7 @@ def _print_advice(
     }.get(dec.mode, dec.mode)
 
     sw = " [搜索改招!]" if dec.switched_from_prior else ""
-    print(f"\n  >>> 【AI 指令】: {dec.action.pretty(cn=True)}  <<<{sw}")
+    print(f"\n  >>> 【AI 指令】: {_fmt_action(dec.action)}  <<<{sw}")
     print(f"      引擎: {mode_cn} | 耗时: {dec.elapsed_ms:.0f} ms")
 
     if len(dec.candidates) > 1:
@@ -133,23 +151,23 @@ def _print_advice(
             mark = "*" if c.action == dec.action else " "
             if dec.worlds_completed > 0:
                 print(
-                    f"      {mark} {c.action.pretty(cn=True):<26s} | 先验 {c.prior_prob*100:5.1f}% "
+                    f"      {mark} {_fmt_action(c.action):<26s} | 先验 {c.prior_prob*100:5.1f}% "
                     f"| 搜索净分 {c.mean_score:+6.2f} (分差 {c.mean_diff:+5.2f})"
                 )
             else:
-                print(f"      {mark} {c.action.pretty(cn=True):<26s} | 概率 {c.prior_prob*100:5.1f}%")
+                print(f"      {mark} {_fmt_action(c.action):<26s} | 概率 {c.prior_prob*100:5.1f}%")
 
     if show_belief and dec.beta_15x3 is not None and tracker.phase == Phase.PLAY:
         bs = summarize_belief(view, dec.beta_15x3, num_worlds=128)
         if bs.feasible:
             print(
                 f"      【算牌透视】{_seat_name(1, tracker.landlord)}: "
-                f"大王{bs.rel1_p_bj*100:3.0f}% 小王{bs.rel1_p_sj*100:3.0f}% "
+                f"D(大王){bs.rel1_p_bj*100:3.0f}% X(小王){bs.rel1_p_sj*100:3.0f}% "
                 f"2约{bs.rel1_exp_2:.1f}张 炸弹{bs.rel1_p_bomb*100:2.0f}% 王炸{bs.rel1_p_rocket*100:2.0f}%"
             )
             print(
                 f"                  {_seat_name(2, tracker.landlord)}: "
-                f"大王{bs.rel2_p_bj*100:3.0f}% 小王{bs.rel2_p_sj*100:3.0f}% "
+                f"D(大王){bs.rel2_p_bj*100:3.0f}% X(小王){bs.rel2_p_sj*100:3.0f}% "
                 f"2约{bs.rel2_exp_2:.1f}张 炸弹{bs.rel2_p_bomb*100:2.0f}% 王炸{bs.rel2_p_rocket*100:2.0f}%"
             )
 
@@ -162,7 +180,7 @@ def _input_cards(prompt: str, expected_n: int) -> np.ndarray:
         try:
             c = parse_cards_text(raw)
         except ValueError as e:
-            print(f"  格式有误 ({e})，示例: 33455678910JQKA22小 或 3 3 4 5 ...")
+            print(f"  格式有误 ({e})，示例: 3345567890JQKA2XD (0/T=10, X=小王, D=大王，不分大小写)")
             continue
         if int(c.sum()) != expected_n:
             print(f"  识别到 {int(c.sum())} 张牌，需要正好 {expected_n} 张，请重输（刚才识别: {_fmt_hand(c)}）。")
@@ -193,7 +211,7 @@ def run_advisor(args: argparse.Namespace) -> None:
     print(f"  当前模型: {model_label}")
     print(f"  搜索档位: {profile.profile_id} (宽度={profile.root_width}, 世界={profile.max_worlds}, 残局≤{profile.endgame_cards}张)")
     print("  快捷指令: 回车=直接采纳AI建议/对方不出 | undo=撤回上一步 | r=热加载最新训练权重 | q=退出")
-    print("  牌面简写: 3-9, 10/T, J, Q, K, A, 2, 小/SJ, 大/BJ  (例: 333456789TJQKA2小大)")
+    print("  牌面简写: 3-9, 0/T/10=10, J, Q, K, A, 2, X=小王, D=大王  (例: 3345567890JQKA2XD，不分大小写)")
     print("#" * 72)
 
     tracker = PublicTableTracker(rule_id=args.rule)
@@ -345,7 +363,7 @@ def run_advisor(args: argparse.Namespace) -> None:
                                 break
                             if len(matches) > 1:
                                 for i, a in enumerate(matches):
-                                    print(f"    [{i}] {a.pretty(cn=True)}")
+                                    print(f"    [{i}] {_fmt_action(a)}")
                                 pick = int(input("  选择歧义声明编号: ").strip())
                                 tracker.apply_play(0, matches[pick])
                                 break
@@ -374,11 +392,11 @@ def run_advisor(args: argparse.Namespace) -> None:
                             matches = tracker.match_opponent_play(s, c)
                             if len(matches) == 1:
                                 tracker.apply_play(s, matches[0])
-                                print(f"  已记录: {_seat_name(s, tracker.landlord)} -> {matches[0].pretty(cn=True)}")
+                                print(f"  已记录: {_seat_name(s, tracker.landlord)} -> {_fmt_action(matches[0])}")
                                 break
                             if len(matches) > 1:
                                 for i, a in enumerate(matches):
-                                    print(f"    [{i}] {a.pretty(cn=True)}")
+                                    print(f"    [{i}] {_fmt_action(a)}")
                                 pick = int(input("  选择对手声明编号: ").strip())
                                 tracker.apply_play(s, matches[pick])
                                 break
