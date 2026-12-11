@@ -1,0 +1,12 @@
+profile_id: standard3
+root_width: 12
+batch_worlds: 8
+max_worlds: 64
+endgame_cards: 14
+endgame_single_trigger_cards: 4
+endgame_single_max_total: 18
+kappa: 0.0
+soft_budget_ms: 2000
+stop_dispatch_ms: 2650
+stop_wait_ms: 2850
+hard_deadline_ms: 3000

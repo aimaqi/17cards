@@ -1,0 +1,12 @@
+profile_id: fast2
+root_width: 6
+batch_worlds: 8
+max_worlds: 32
+endgame_cards: 14
+endgame_single_trigger_cards: 4
+endgame_single_max_total: 18
+kappa: 0.0
+soft_budget_ms: 1000
+stop_dispatch_ms: 1700
+stop_wait_ms: 1850
+hard_deadline_ms: 2000

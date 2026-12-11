@@ -1,0 +1,12 @@
+arch_profile: small_v1
+history_id: conv16
+play_head: hand_after
+history_dim: 64
+trunk_dim: 256
+num_res_blocks: 2
+action_dim: 64
+hand_after_dim: 32
+bid_hidden: 64
+belief_hidden: 96
+critic_hidden: [192]
+num_value_bins: 85

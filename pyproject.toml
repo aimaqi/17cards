@@ -1,0 +1,32 @@
+[build-system]
+requires = ["setuptools>=68", "wheel", "pybind11>=2.12"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "ddz"
+version = "0.1.0"
+description = "High-throughput single-machine 3-player Dou Dizhu AI (SPEC v1.2)"
+requires-python = ">=3.11"
+dependencies = [
+    "torch>=2.7",
+    "numpy>=1.26",
+    "scipy>=1.12",
+    "pyyaml>=6.0",
+    "pybind11>=2.12",
+    "psutil>=5.9",
+    "tqdm>=4.66",
+]
+
+[project.optional-dependencies]
+dev = [
+    "pytest>=8.0",
+    "tensorboard>=2.16",
+]
+
+[tool.setuptools.packages.find]
+where = ["."]
+include = ["ddz*"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+addopts = "-v"

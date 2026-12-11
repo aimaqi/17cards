@@ -1,0 +1,11 @@
+rule_id: classic_rob_v1
+rule_index: 1
+has_auction: true
+has_double: true
+has_spring: true
+allow_dup_airplane_single_wings: false
+score_scale: 16.0
+entropy_coef: 0.01
+redeal_target: zero_bootstrap
+max_redeals: 64
+client_match_status: unverified

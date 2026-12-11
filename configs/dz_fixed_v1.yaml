@@ -1,0 +1,11 @@
+rule_id: dz_fixed_v1
+rule_index: 0
+has_auction: false
+has_double: false
+has_spring: false
+allow_dup_airplane_single_wings: false
+score_scale: 2.0
+entropy_coef: 0.01
+redeal_target: zero_bootstrap
+max_redeals: 64
+client_match_status: unverified

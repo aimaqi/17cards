@@ -1,0 +1,26 @@
+# Local Ryzen 9 9950X3D + RTX 5080 (16 GB) + WSL2 (24 GB) defaults (SPEC v1.2)
+device: cuda
+precision: bf16
+num_threads: 12
+envs_per_thread: 32
+pin_ccd0: true
+infer_target_batch: 128
+infer_max_batch: 256
+infer_timeout_us: 1000
+episodes_per_gen_init: 384
+target_rows_min: 8192
+target_rows_max: 16384
+ppo_epochs: 2
+minibatch_states: 512
+microbatch_max_states: 512
+microbatch_max_actions: 32768
+clip_eps: 0.15
+kl_stop: 0.02
+adv_clip: 6.0
+adv_rms_ema: 0.99
+lr: 2.0e-4
+weight_decay: 1.0e-4
+grad_clip_norm: 1.0
+value_loss_coef: 0.5
+belief_loss_coef: 0.10
+vram_budget_gib: 13.0
