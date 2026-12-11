@@ -4,10 +4,10 @@ setlocal
 cd /d "%~dp0"
 title DDZ 网战实时 AI 指挥军师 (standard3)
 
-set "CKPT_ARG=runs/classic_large_v1/champion.pt"
-if not exist "runs\classic_large_v1\champion.pt" (
-    if exist "runs\classic_large_v1\policy_latest.pt" (
-        set "CKPT_ARG=runs/classic_large_v1/policy_latest.pt"
+set "CKPT_ARG=runs/classic_large_v1/policy_latest.pt"
+if not exist "runs\classic_large_v1\policy_latest.pt" (
+    if exist "runs\classic_large_v1\champion.pt" (
+        set "CKPT_ARG=runs/classic_large_v1/champion.pt"
     )
 )
 
