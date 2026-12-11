@@ -1,0 +1,86 @@
+# ============================================================
+# Neural network weights, checkpoints & training artifacts
+# ============================================================
+*.pt
+*.pth
+*.ckpt
+*.safetensors
+*.onnx
+*.bin
+*.pkl
+*.pickle
+*.h5
+*.hdf5
+*.npz
+*.npy
+*.engine
+*.trt
+*.mmap
+
+# Training runs, logs, replays, datasets & eval dumps
+runs/
+checkpoints/
+weights/
+models/
+data/
+datasets/
+replays/
+logs/
+outputs/
+artifacts/
+eval_results/
+benchmarks/
+wandb/
+tb_logs/
+events.out.tfevents*
+
+# Downloaded external baselines & pretrained models (DouZero / PerfectDou)
+third_party/
+external/
+baselines/
+
+# ============================================================
+# Python, virtualenvs & C++ / pybind11 build artifacts
+# ============================================================
+__pycache__/
+*.py[cod]
+*$py.class
+.venv/
+venv/
+env/
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+.coverage
+htmlcov/
+
+build/
+dist/
+*.egg-info/
+*.so
+*.pyd
+*.dll
+*.dylib
+*.o
+*.obj
+*.a
+*.lib
+*.exp
+*.pdb
+CMakeFiles/
+CMakeCache.txt
+cmake_install.cmake
+compile_commands.json
+_skbuild/
+
+# ============================================================
+# OS & IDE files
+# ============================================================
+.DS_Store
+Thumbs.db
+*.swp
+*.swo
+*~
+*.tmp
+.vscode/
+.idea/
