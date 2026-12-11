@@ -321,12 +321,14 @@ def train_main(args: argparse.Namespace) -> None:
                 run_dir / "policy_latest.pt",
                 learner.publish(), rule.rule_id, generation, total_rows,
             )
-            if generation % (args.save_interval * 5) == 0:
-                save_policy_only(
-                    run_dir / f"policy_gen{generation:06d}.pt",
-                    learner.publish(), rule.rule_id, generation, total_rows,
-                )
             last_ckpt_time = now
+
+        # Permanent milestone policy archive (independent of frequent overwrite saves)
+        if args.archive_interval > 0 and (generation % args.archive_interval == 0):
+            save_policy_only(
+                run_dir / f"policy_gen{generation:06d}.pt",
+                learner.publish(), rule.rule_id, generation, total_rows,
+            )
 
     # Final atomic save on exit
     save_checkpoint(
@@ -359,8 +361,14 @@ def main(argv: Sequence[str] | None = None) -> None:
     parser.add_argument("--entropy-coef", type=float, default=None)
     parser.add_argument("--adv-clip", type=float, default=None)
     parser.add_argument("--snapshot-interval", type=int, default=50)
-    parser.add_argument("--save-interval", type=int, default=20)
-    parser.add_argument("--eval-interval", type=int, default=25)
+    parser.add_argument("--save-interval", type=int, default=100)
+    parser.add_argument(
+        "--archive-interval",
+        type=int,
+        default=2000,
+        help="Generations between permanent policy_genXXXXXX.pt archives (0 = disable)",
+    )
+    parser.add_argument("--eval-interval", type=int, default=200)
     parser.add_argument("--eval-seeds", type=int, default=30)
     parser.add_argument("--freeze-backbone-gens", type=int, default=0)
     parser.add_argument("--zero-init-bid", action="store_true")

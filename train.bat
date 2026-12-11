@@ -24,9 +24,10 @@ wsl -d Ubuntu -- /root/.venvs/ddz/bin/python -u -m ddz.cli.train ^
     --arch large_v1 ^
     --run-dir %RUN_DIR% ^
     %RESUME_ARG% ^
-    --eval-interval 50 ^
+    --eval-interval 200 ^
     --eval-seeds 30 ^
-    --save-interval 25 ^
+    --save-interval 100 ^
+    --archive-interval 2000 ^
     --snapshot-interval 50 ^
     %*
 
