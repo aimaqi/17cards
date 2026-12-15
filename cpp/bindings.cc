@@ -76,9 +76,25 @@ PYBIND11_MODULE(_ddz_cpp, m) {
         return format_action(numpy_or_bytes_to_action(obj));
     });
 
-    m.def("action_beats", [](const py::object& cand, const py::object& table) {
-        return action_beats(numpy_or_bytes_to_action(cand), numpy_or_bytes_to_action(table));
-    });
+    m.def("action_beats", [](const py::object& cand, const py::object& table, const std::string& rule) {
+        const auto c = numpy_or_bytes_to_action(cand);
+        const auto t = numpy_or_bytes_to_action(table);
+        const auto cfg = make_rule_config(rule);
+        // DouZero compares card multisets. Four consecutive triples also
+        // admit two single-wing declarations in our action ABI, on either side.
+        const bool ambiguous_table = t.kind == ACT_AIRPLANE_SINGLE && t.run >= 3;
+        const bool ambiguous_reply = t.kind == ACT_TRIPLE_CHAIN && t.run == 4 &&
+                                     c.kind == ACT_AIRPLANE_SINGLE && c.run == 3;
+        if (cfg.rule_id == RULE_DZ_FIXED_V1 && (ambiguous_table || ambiguous_reply)) {
+            if (c.kind == ACT_PASS || c.kind > ACT_ROCKET) return false;
+            const auto moves = generate_legal_play_moves(c.counts, t, false, cfg);
+            for (const auto& move : moves) {
+                if (move.counts == c.counts) return true;
+            }
+            return false;
+        }
+        return action_beats(c, t);
+    }, py::arg("cand"), py::arg("table"), py::arg("rule_id") = "classic_rob_v1");
 
     m.def("generate_legal_play_moves",
           [](const py::array_t<uint8_t, py::array::c_style | py::array::forcecast>& hand_arr,
@@ -262,6 +278,7 @@ PYBIND11_MODULE(_ddz_cpp, m) {
              py::arg("envs_per_thread") = 32,
              py::arg("pin_cores") = true)
         .def("reset_generation", &EnvPool::reset_generation,
+             py::arg("plan"), py::arg("incremental") = false, py::arg("defer_forced") = false,
              py::call_guard<py::gil_scoped_release>())
         .def("is_done", &EnvPool::is_done)
         .def("active_count", &EnvPool::active_count)
@@ -303,6 +320,11 @@ PYBIND11_MODULE(_ddz_cpp, m) {
                      d["policy_id"] = b.policy_id;
                      d["slot_ids"] = slot_ids;
                      d["seats"] = seats;
+                     if (!b.hist_start.empty()) {
+                         py::array_t<int32_t> starts({B});
+                         std::memcpy(starts.mutable_data(), b.hist_start.data(), b.hist_start.size() * sizeof(int32_t));
+                         d["hist_start"] = starts;
+                     }
                      d["cards"] = cards;
                      d["public"] = pub;
                      d["hist"] = hist;
@@ -327,6 +349,45 @@ PYBIND11_MODULE(_ddz_cpp, m) {
                  py::gil_scoped_release rel;
                  self.step_batches(v_slot, v_seat, v_pick, v_lp);
              })
+        .def("episode_results", [](const EnvPool& self, bool faults_only, bool include_actions) {
+            py::list rows;
+            for (const auto& ep : self.completed()) {
+                if (faults_only && !ep.liveness_fault) continue;
+                py::dict row;
+                row["episode_id"] = ep.spec.episode_id;
+                row["seed"] = ep.spec.seed;
+                row["rule_id"] = ep.spec.rule_id;
+                row["seat_policy"] = ep.spec.seat_policy;
+                row["reward"] = ep.final_reward;
+                row["landlord"] = ep.landlord;
+                row["redeals"] = ep.redeal_count;
+                row["liveness_fault"] = ep.liveness_fault;
+                row["spring"] = ep.spring;
+                row["bombs"] = ep.bombs;
+                row["rockets"] = ep.rockets;
+                row["robs"] = ep.robs;
+                if (!include_actions) {
+                    rows.append(row);
+                    continue;
+                }
+                // Legal indices in pending-seat order, including all redeals.
+                std::vector<int32_t> picks;
+                std::array<int, 3> calls{}, declines{};
+                for (const auto& step : ep.steps) {
+                    for (uint8_t k = 0; k < step.num_choices; ++k) {
+                        picks.push_back(step.picks[k]);
+                        const auto kind = step.actions[k].kind;
+                        if (kind == ACT_CALL || kind == ACT_NO_CALL) ++calls[step.seats[k]];
+                        if (kind == ACT_NO_CALL) ++declines[step.seats[k]];
+                    }
+                }
+                row["picks"] = picks;
+                row["calls"] = calls;
+                row["declines"] = declines;
+                rows.append(row);
+            }
+            return rows;
+        }, py::arg("faults_only") = false, py::arg("include_actions") = true)
         .def("build_train_batch",
              [](EnvPool& self, bool full_history, int hist_cap, bool redeal_zero_bootstrap) {
                  TrainBatchData tb;

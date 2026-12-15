@@ -54,8 +54,6 @@ class PublicTableTracker:
         self.declined_call = [False, False, False]
         self.rob_queue: List[int] = []
         self.rob_pos: int = 0
-        self.in_rerob: bool = False
-        self.anyone_robbed: bool = False
         self.bid_log: List[Tuple[int, int]] = []  # (seat, code 0..3)
 
         self.double_states = [
@@ -92,8 +90,6 @@ class PublicTableTracker:
             "declined_call": list(self.declined_call),
             "rob_queue": list(self.rob_queue),
             "rob_pos": self.rob_pos,
-            "in_rerob": self.in_rerob,
-            "anyone_robbed": self.anyone_robbed,
             "bid_log": list(self.bid_log),
             "double_states": list(self.double_states),
             "double_mult": list(self.double_mult),
@@ -226,45 +222,29 @@ class PublicTableTracker:
                 return "continue"
             self.caller = seat
             self.temp_landlord = seat
+            # Each eligible seat appears once, including the caller at the end.
             self.rob_queue = [
-                (seat + step) % 3 for step in (1, 2) if not self.declined_call[(seat + step) % 3]
+                (seat + step) % 3 for step in (1, 2, 3) if not self.declined_call[(seat + step) % 3]
             ]
             self.rob_pos = 0
-            if not self.rob_queue:
-                self.landlord = seat
-                self.temp_landlord = -1
-                self.current_seat = -1
-                self.phase = Phase.DOUBLE
-                return "need_bottom"
-            self.phase = Phase.ROB
-            self.current_seat = self.rob_queue[0]
-            return "continue"
+        else:
+            act = Action.simple(ActionKind.ROB if is_yes else ActionKind.NO_ROB)
+            self.hist.append((act, seat))
+            if len(self.bid_log) < 4:
+                self.bid_log.append((seat, 3 if is_yes else 2))
+            if is_yes:
+                self.temp_landlord = seat
+                self.robs += 1
+            self.rob_pos += 1
 
-        # PHASE_ROB
-        act = Action.simple(ActionKind.ROB if is_yes else ActionKind.NO_ROB)
-        self.hist.append((act, seat))
-        if len(self.bid_log) < 4:
-            self.bid_log.append((seat, 3 if is_yes else 2))
-        if is_yes:
-            self.temp_landlord = seat
-            self.robs += 1
-            if not self.in_rerob:
-                self.anyone_robbed = True
-        if self.in_rerob:
-            self.landlord = self.temp_landlord
-            self.temp_landlord = -1
-            self.current_seat = -1
-            self.phase = Phase.DOUBLE
-            return "need_bottom"
-        self.rob_pos += 1
         if self.rob_pos < len(self.rob_queue):
-            self.current_seat = self.rob_queue[self.rob_pos]
-            return "continue"
-        if self.anyone_robbed:
-            self.in_rerob = True
-            self.current_seat = self.caller
-            return "continue"
-        self.landlord = self.caller
+            next_seat = self.rob_queue[self.rob_pos]
+            if next_seat != self.caller or self.robs > 0:
+                self.phase = Phase.ROB
+                self.current_seat = next_seat
+                return "continue"
+
+        self.landlord = self.temp_landlord
         self.temp_landlord = -1
         self.current_seat = -1
         self.phase = Phase.DOUBLE
@@ -349,14 +329,8 @@ class PublicTableTracker:
         if self.phase != Phase.ROB:
             return 0
         mask = 0
-        if self.in_rerob:
-            if 0 <= self.caller < 3:
-                mask |= 1 << self.caller
-            return mask
-        for i in range(self.rob_pos, len(self.rob_queue)):
-            mask |= 1 << self.rob_queue[i]
-        if 0 <= self.caller < 3 and (self.anyone_robbed or self.rob_pos < len(self.rob_queue)):
-            mask |= 1 << self.caller
+        for seat in self.rob_queue[self.rob_pos:]:
+            mask |= 1 << seat
         return mask
 
     def build_policy_view(self, full_history: bool = True, hist_cap: int = 16) -> PolicyView:

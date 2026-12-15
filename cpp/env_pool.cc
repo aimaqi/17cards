@@ -117,21 +117,24 @@ void EnvPool::refresh_slot_legal(Slot& sl) {
 void EnvPool::start_slot(int slot_idx, const EpisodeSpec& spec) {
     Slot& sl = slots_[slot_idx];
     sl.active = true;
+    sl.result = {};
     sl.spec = spec;
+    sl.history_cursor = {};
     sl.log_steps.clear();
     sl.log_steps.reserve(64);
     sl.table.reset(spec.seed, spec.rule_id);
     refresh_slot_legal(sl);
 }
 
-void EnvPool::reset_generation(const std::vector<EpisodeSpec>& plan) {
+void EnvPool::reset_generation(const std::vector<EpisodeSpec>& plan, bool incremental, bool defer_forced) {
+    incremental_ = incremental;
+    defer_forced_ = defer_forced;
     plan_ = plan;
-    next_plan_idx_.store(0, std::memory_order_relaxed);
     completed_.clear();
     completed_.reserve(plan_.size());
 
     int initial_active = std::min<int>(num_slots_, static_cast<int>(plan_.size()));
-    next_plan_idx_.store(static_cast<size_t>(initial_active), std::memory_order_relaxed);
+    next_plan_idx_ = static_cast<size_t>(initial_active);
 
     pool_.parallel_for(num_slots_, [this, initial_active](int s, int e) {
         for (int i = s; i < e; ++i) {
@@ -162,11 +165,15 @@ int EnvPool::completed_count() const noexcept {
 }
 
 std::vector<PolicyBatch> EnvPool::gather_batches(bool full_history, int hist_cap) {
+    if (incremental_ && !full_history) {
+        throw std::invalid_argument("Incremental sampling requires a full-history policy");
+    }
     struct ItemRef {
         int32_t slot_id;
         int32_t seat;
         int32_t num_legal;
         int32_t h_len;
+        int32_t h_start;
     };
 
     std::map<int32_t, std::vector<ItemRef>> by_policy;
@@ -177,9 +184,12 @@ std::vector<PolicyBatch> EnvPool::gather_batches(bool full_history, int hist_cap
         for (int s = 0; s < 3; ++s) {
             if (!sl.seat_pending[s]) continue;
             int32_t pid = sl.spec.seat_policy[s];
-            by_policy[pid].push_back(ItemRef{
-                i, s, static_cast<int32_t>(sl.cached_legal[s].size()), hl
-            });
+            const int32_t size = static_cast<int32_t>(sl.cached_legal[s].size());
+            const int32_t start = incremental_ ? sl.history_cursor[s] : 0;
+            // Deferred rows consume no history. The next non-forced decision
+            // receives all events since the previous network invocation.
+            const int32_t len = (defer_forced_ && size == 1) ? 0 : hl - start;
+            by_policy[pid].push_back(ItemRef{i, s, size, len, start});
         }
     }
 
@@ -205,11 +215,13 @@ std::vector<PolicyBatch> EnvPool::gather_batches(bool full_history, int hist_cap
         batch.hist_len = H;
         batch.slot_ids.resize(B);
         batch.seats.resize(B);
+        if (incremental_) batch.hist_start.resize(B);
         batch.offsets.resize(B + 1);
         batch.offsets[0] = 0;
         for (int i = 0; i < B; ++i) {
             batch.slot_ids[i] = items[i].slot_id;
             batch.seats[i] = items[i].seat;
+            if (incremental_) batch.hist_start[i] = items[i].h_start;
             batch.offsets[i + 1] = batch.offsets[i] + items[i].num_legal;
         }
         batch.total_actions = batch.offsets[B];
@@ -230,7 +242,7 @@ std::vector<PolicyBatch> EnvPool::gather_batches(bool full_history, int hist_cap
                     batch.pub.data() + static_cast<size_t>(i) * PUBLIC_BYTES,
                     batch.hist.data() + static_cast<size_t>(i) * H * HIST_EVENT_BYTES,
                     batch.mask.data() + static_cast<size_t>(i) * H,
-                    H,
+                    incremental_ ? it.h_len : H,
                     full_history);
 
                 const auto& leg = sl.cached_legal[it.seat];
@@ -323,36 +335,45 @@ void EnvPool::step_batches(
             }
             sl.log_steps.push_back(rec);
 
-            StepOutput out = sl.table.step(choices);
-            if (out.done || out.liveness_fault) {
-                CompletedEpisode ep{};
-                ep.spec = sl.spec;
-                ep.steps = std::move(sl.log_steps);
-                ep.final_reward = out.reward;
-                ep.redeal_count = sl.table.redeal_count();
-                ep.liveness_fault = out.liveness_fault;
-                ep.spring = out.spring;
-                ep.bombs = sl.table.bombs();
-                ep.rockets = sl.table.rockets();
-                ep.robs = sl.table.robs();
-                {
-                    std::lock_guard<std::mutex> lk(completed_mu_);
-                    completed_.push_back(std::move(ep));
+            // Cursor is the length *before* the simultaneous step. All three
+            // double declarations must appear together on the next observation.
+            if (incremental_) {
+                for (const auto& choice : choices) {
+                    int s = choice.first;
+                    if (!defer_forced_ || sl.cached_legal[s].size() > 1) {
+                        sl.history_cursor[s] = sl.table.hist_length();
+                    }
                 }
-
-                // Dynamic work stealing: grab next unassigned EpisodeSpec in this generation
-                size_t next_idx = next_plan_idx_.fetch_add(1, std::memory_order_relaxed);
-                if (next_idx < plan_.size()) {
-                    start_slot(sid, plan_[next_idx]);
-                } else {
-                    sl.active = false;
-                    sl.seat_pending = {false, false, false};
-                }
-            } else {
-                refresh_slot_legal(sl);
             }
+            sl.result = sl.table.step(choices);
+            if (sl.result.redealt) sl.history_cursor = {};
+            if (!sl.result.done && !sl.result.liveness_fault) refresh_slot_legal(sl);
         }
     });
+
+    // Commit in input order after the barrier. Worker scheduling must not change
+    // replay row order or which deal consumes the next random samples in a slot.
+    for (int sid : touched) {
+        Slot& sl = slots_[sid];
+        if (!sl.result.done && !sl.result.liveness_fault) continue;
+        auto& ep = completed_.emplace_back();
+        ep.spec = sl.spec;
+        ep.steps = std::move(sl.log_steps);
+        ep.final_reward = sl.result.reward;
+        ep.redeal_count = sl.table.redeal_count();
+        ep.landlord = static_cast<int8_t>(sl.table.landlord());
+        ep.liveness_fault = sl.result.liveness_fault;
+        ep.spring = sl.result.spring;
+        ep.bombs = sl.table.bombs();
+        ep.rockets = sl.table.rockets();
+        ep.robs = sl.table.robs();
+        if (next_plan_idx_ < plan_.size()) {
+            start_slot(sid, plan_[next_plan_idx_++]);
+        } else {
+            sl.active = false;
+            sl.seat_pending = {false, false, false};
+        }
+    }
 }
 
 TrainBatchData EnvPool::build_train_batch(

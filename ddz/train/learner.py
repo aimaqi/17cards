@@ -16,6 +16,7 @@ from ddz.nn.export import PolicyOnly
 from ddz.nn.model import Model
 from ddz.obs.csr import segment_entropy, segment_log_softmax
 from ddz.train.collector import TrainBatch
+from ddz.train.curriculum import TrainingPlan, allowed_scores, teacher_targets
 
 
 @dataclass
@@ -54,9 +55,29 @@ class TrainStats:
     grad_norm_pre: float
     grad_clip_rate: float
     opt_steps: int
+    updated_rows: int
+    completed_epochs: int
+    minibatch_sizes: list[int]
+    minibatch_kl: list[float]
+    minibatch_grad_norm: list[float]
     kl_early_stopped: bool
     old_v_s: float
     update_s: float
+    loss_teacher: float
+    teacher_counts: dict[str, int]
+    teacher_s: float
+    high_rows: int
+    high_value_rmse: float | None
+    high_adv_clip_frac: float | None
+
+
+def balanced_minibatches(rows: int, limit: int) -> list[int]:
+    """Cover every shuffled row with ceil(rows/limit) nearly equal logical steps."""
+    if rows <= 0 or limit <= 0:
+        raise ValueError("rows and minibatch_states must be positive")
+    count = (rows + limit - 1) // limit
+    size, extra = divmod(rows, count)
+    return [size + 1] * extra + [size] * (count - extra)
 
 
 def _build_adamw_param_groups(model: Model, weight_decay: float) -> list[dict]:
@@ -151,6 +172,7 @@ class Learner:
             torch.set_float32_matmul_precision("high")
         self.model = model.to(self.device)
         self.cfg = cfg
+        self.plan: TrainingPlan | None = None
         self.use_bf16 = bool(
             cfg.use_bf16 and self.device.type == "cuda" and torch.cuda.is_bf16_supported()
         )
@@ -180,6 +202,20 @@ class Learner:
             self._old_v_fn = torch.compile(self._old_v_step_eager, dynamic=True)
             self._fwd_loss_fn = torch.compile(self._fwd_loss_step_eager, dynamic=True)
 
+    def configure_plan(self, plan: TrainingPlan) -> None:
+        self.plan = plan
+        self.cfg.lr = plan.lr
+        self.cfg.kl_stop = plan.kl_stop
+        self.cfg.adv_clip = plan.adv_clip
+
+    def value(self, h, priv, pub):
+        lp, v = self.model.value(h, priv, score_scale=self.cfg.score_scale)
+        if self.plan and self.plan.mask_value:
+            possible = allowed_scores(pub, self._support_i64)
+            lp = F.log_softmax(lp.float().masked_fill(~possible, -torch.inf), dim=-1)
+            v = (lp.exp() * self._support_i64.float()).sum(1) / self.cfg.score_scale
+        return lp, v
+
     def set_backbone_frozen(self, frozen: bool) -> None:
         """For Stage 1 -> Stage 2 transfer (SPEC Section 7: freeze trunk/play/history first 10 gens)."""
         if frozen == self._backbone_frozen:
@@ -201,7 +237,7 @@ class Learner:
         obs = ActorBatch(cards=cards, public=pub, hist=hist, mask=mask)
         with torch.amp.autocast("cuda", dtype=torch.bfloat16, enabled=self.use_bf16):
             h = self.model.encode(obs)
-            _, v_exp = self.model.value(h, priv, score_scale=self.cfg.score_scale)
+            _, v_exp = self.value(h, priv, pub)
         return v_exp
 
     def _fwd_loss_step_eager(
@@ -219,7 +255,11 @@ class Learner:
         old_lp: torch.Tensor,
         adv: torch.Tensor,
         tbin: torch.Tensor,
+        value_weights: torch.Tensor | None,
+        teacher_picks: torch.Tensor | None,
+        teacher_weights: torch.Tensor | None,
     ) -> Tuple[
+        torch.Tensor,
         torch.Tensor,
         torch.Tensor,
         torch.Tensor,
@@ -234,7 +274,7 @@ class Learner:
             h = self.model.encode(obs)
             logits = self.model.logits(h, obs, csr, owner=owner)
             beta = self.model.belief(h)
-            v_logp, _ = self.model.value(h, priv, score_scale=self.cfg.score_scale)
+            v_logp, _ = self.value(h, priv, pub)
 
         # All PPO math, log-softmax, ratios, and losses strictly in FP32
         log_probs = segment_log_softmax(logits.float(), off, owner=owner)
@@ -245,7 +285,10 @@ class Learner:
         surr1 = ratio * adv
         surr2 = ratio.clamp(1.0 - self.cfg.clip_eps, 1.0 + self.cfg.clip_eps) * adv
         l_pi = -torch.minimum(surr1, surr2).mean()
-        l_v = F.nll_loss(v_logp.float(), tbin)
+        if value_weights is None:
+            l_v = F.nll_loss(v_logp.float(), tbin)
+        else:
+            l_v = (F.nll_loss(v_logp.float(), tbin, reduction="none") * value_weights).mean()
         l_b = _compute_belief_loss(beta.float(), bt)
         ent = segment_entropy(log_probs, off, owner=owner).mean()
 
@@ -255,9 +298,14 @@ class Learner:
             + self.cfg.belief_loss_coef * l_b
             - self.cfg.entropy_coef * ent
         )
+        l_teacher = loss.new_zeros(())
+        if teacher_picks is not None:
+            teacher_lp = log_probs[off[:-1].long() + teacher_picks]
+            l_teacher = -(teacher_lp * teacher_weights).mean()
+            loss = loss + self.plan.teacher_coef * l_teacher
         kl = (ratio - 1.0 - log_ratio).mean().detach()
         clip_f = ((ratio - 1.0).abs() > self.cfg.clip_eps).float().mean().detach()
-        return loss, l_pi.detach(), l_v.detach(), l_b.detach(), ent.detach(), kl, clip_f
+        return loss, l_pi.detach(), l_v.detach(), l_b.detach(), ent.detach(), kl, clip_f, l_teacher.detach()
 
     @torch.inference_mode()
     def _compute_old_v_gpu(
@@ -308,11 +356,26 @@ class Learner:
         )
         return old_v_g.cpu()
 
-    def update(self, batch: TrainBatch) -> TrainStats:
+    def update(self, batch: TrainBatch, *, generation: int | None = None, teacher=None) -> TrainStats:
+        if batch.num_liveness_faults:
+            raise ValueError("Cannot update a batch containing liveness faults")
         N = batch.num_rows
         if N == 0:
             raise ValueError("Cannot update on empty TrainBatch")
 
+        labels = None
+        teacher_s = 0.
+        if self.plan:
+            if generation is None:
+                raise ValueError("Training plan requires the absolute generation")
+            if self.plan.teacher_coef:
+                if teacher is None or self._backbone_frozen:
+                    raise ValueError("Distillation needs a teacher and a trainable play policy")
+                started = time.perf_counter()
+                labels = teacher_targets(batch, teacher, self.plan, generation)
+                teacher_s = time.perf_counter() - started
+            for group in self.optimizer.param_groups:
+                group["lr"] = self.plan.rate(generation)
         t0 = time.perf_counter()
 
         # Keep lightweight integer metadata on CPU for zero-sync microbatch sizing & hist trimming
@@ -339,6 +402,13 @@ class Learner:
         picks_g = batch.picks.to(dev, dtype=torch.int64, non_blocking=True)
         old_lp_g = batch.old_logp.to(dev, non_blocking=True)
         targets_g = batch.targets.to(dev, dtype=torch.int64, non_blocking=True)
+        teacher_picks = labels.picks.to(dev) if labels else None
+        teacher_weights = labels.weights.to(dev) if labels else None
+        high = (pub_g[:, 3] == 1) & (pub_g[:, 35:38].sum(1) >= 2)
+        value_weights = None
+        if self.plan and self.plan.high_value_weight != 1:
+            value_weights = 1. + high.float() * (self.plan.high_value_weight - 1.)
+            value_weights /= value_weights.mean()
 
         # 1. Frozen V_{phi_0} on GPU
         old_v_g = self._compute_old_v_gpu(cards_g, pub_g, hist_g, mask_g, priv_g, row_hist_len_np)
@@ -347,11 +417,20 @@ class Learner:
 
         # 2. Vectorized 85-bin lookup & guarded Actor advantages on GPU
         target_bins_g = torch.searchsorted(self._support_i64, targets_g)
+        if self.plan:
+            bins = target_bins_g.clamp_max(len(self._support_i64) - 1)
+            valid = self._support_i64[bins] == targets_g
+            if self.plan.mask_value:
+                valid &= allowed_scores(pub_g, self._support_i64).gather(1, bins[:, None]).flatten()
+            if not valid.all():
+                raise ValueError("Return outside the current seat's value support")
         raw_adv_g = targets_g.float() / float(self.cfg.score_scale) - old_v_g
         raw_adv_std_t = raw_adv_g.std(unbiased=False)
         batch_rms_t = torch.sqrt((raw_adv_g * raw_adv_g).mean())
 
         batch_rms_val, raw_adv_std = torch.stack([batch_rms_t, raw_adv_std_t]).cpu().tolist()
+        if not math.isfinite(batch_rms_val):
+            raise FloatingPointError("Non-finite advantage RMS")
         self.adv_rms = self.cfg.adv_rms_ema * self.adv_rms + (1.0 - self.cfg.adv_rms_ema) * float(batch_rms_val)
         denom = max(1.0, self.adv_rms)
         norm_adv_g = raw_adv_g / denom
@@ -363,7 +442,7 @@ class Learner:
             adv_clip_frac_t = torch.zeros((), device=dev, dtype=torch.float32)
             adv_all_g = norm_adv_g
 
-        # 3. PPO epochs with GPU-resident slicing & zero inner-loop .item() stalls
+        # 3. PPO epochs with GPU-resident slicing & one safety check per logical step
         self.model.train()
         uses_gru = self.model.cfg.uses_gru
         H_full = int(hist_g.shape[1])
@@ -376,9 +455,13 @@ class Learner:
         tot_ent_t = zero_s.clone()
         tot_kl_t = zero_s.clone()
         tot_clip_t = zero_s.clone()
+        tot_teacher_t = zero_s.clone()
         tot_grad_norm_t = zero_s.clone()
         grad_clipped_t = zero_s.clone()
 
+        sizes = balanced_minibatches(N, self.cfg.minibatch_states)
+        batch_sizes, batch_kls, batch_norms = [], [], []
+        updated_rows = 0
         opt_steps = 0
         kl_stopped = False
 
@@ -386,11 +469,10 @@ class Learner:
             perm_np = self._rng.permutation(N)
             perm_g = torch.from_numpy(perm_np).to(dev, dtype=torch.int64, non_blocking=True)
             mb_start = 0
-            while mb_start < N:
-                mb_end = min(N, mb_start + self.cfg.minibatch_states)
+            for mb_B in sizes:
+                mb_end = mb_start + mb_B
                 mb_idx_np = perm_np[mb_start:mb_end]
                 mb_idx_g = perm_g[mb_start:mb_end]
-                mb_B = int(mb_idx_np.shape[0])
                 mb_start = mb_end
 
                 self.optimizer.zero_grad(set_to_none=True)
@@ -402,6 +484,7 @@ class Learner:
                 mb_ent_t = zero_s.clone()
                 mb_kl_t = zero_s.clone()
                 mb_clip_t = zero_s.clone()
+                mb_teacher_t = zero_s.clone()
 
                 # Split logical minibatch into GPU microbatches along state boundaries (pure CPU ints)
                 sub_pos = 0
@@ -432,7 +515,7 @@ class Learner:
 
                     rec_mb, off_mb, owner_mb = _slice_csr_gpu(rec_g, offsets_g, sub_idx_g, act_cnt)
 
-                    loss, l_pi, l_v, l_b, ent, kl, clip_f = self._fwd_loss_fn(
+                    loss, l_pi, l_v, l_b, ent, kl, clip_f, l_teacher = self._fwd_loss_fn(
                         cards_g[sub_idx_g],
                         pub_g[sub_idx_g],
                         hist_mb,
@@ -446,6 +529,9 @@ class Learner:
                         old_lp_g[sub_idx_g],
                         adv_all_g[sub_idx_g],
                         target_bins_g[sub_idx_g],
+                        value_weights[sub_idx_g] if value_weights is not None else None,
+                        teacher_picks[sub_idx_g] if labels else None,
+                        teacher_weights[sub_idx_g] if labels else None,
                     )
                     (loss * weight).backward()
 
@@ -457,28 +543,39 @@ class Learner:
                         mb_ent_t.add_(ent, alpha=weight)
                         mb_kl_t.add_(kl, alpha=weight)
                         mb_clip_t.add_(clip_f, alpha=weight)
+                        mb_teacher_t.add_(l_teacher, alpha=weight)
 
                 # Global grad norm clip across all heads (stays on GPU)
                 grad_norm_t = torch.nn.utils.clip_grad_norm_(
                     self._trainable_params, self.cfg.grad_clip_norm
                 )
+                kl_value, norm_value, loss_value = torch.stack(
+                    [mb_kl_t, grad_norm_t, mb_loss_t]
+                ).tolist()
+                if not all(map(math.isfinite, (kl_value, norm_value, loss_value))):
+                    raise FloatingPointError("Non-finite PPO loss, KL or gradient norm")
+                batch_sizes.append(mb_B)
+                batch_kls.append(kl_value)
+                batch_norms.append(norm_value)
+                if kl_value > self.cfg.kl_stop:
+                    self.optimizer.zero_grad(set_to_none=True)
+                    kl_stopped = True
+                    break
                 self.optimizer.step()
+                updated_rows += mb_B
                 opt_steps += 1
 
                 with torch.no_grad():
-                    tot_loss_t.add_(mb_loss_t)
-                    tot_pi_t.add_(mb_pi_t)
-                    tot_v_t.add_(mb_v_t)
-                    tot_b_t.add_(mb_b_t)
-                    tot_ent_t.add_(mb_ent_t)
-                    tot_kl_t.add_(mb_kl_t)
-                    tot_clip_t.add_(mb_clip_t)
+                    tot_loss_t.add_(mb_loss_t, alpha=mb_B)
+                    tot_pi_t.add_(mb_pi_t, alpha=mb_B)
+                    tot_v_t.add_(mb_v_t, alpha=mb_B)
+                    tot_b_t.add_(mb_b_t, alpha=mb_B)
+                    tot_ent_t.add_(mb_ent_t, alpha=mb_B)
+                    tot_kl_t.add_(mb_kl_t, alpha=mb_B)
+                    tot_clip_t.add_(mb_clip_t, alpha=mb_B)
+                    tot_teacher_t.add_(mb_teacher_t, alpha=mb_B)
                     tot_grad_norm_t.add_(grad_norm_t)
                     grad_clipped_t.add_((grad_norm_t > self.cfg.grad_clip_norm).float())
-
-                if float(mb_kl_t.item()) > self.cfg.kl_stop:
-                    kl_stopped = True
-                    break
 
             if kl_stopped:
                 break
@@ -496,11 +593,15 @@ class Learner:
                 tot_grad_norm_t,
                 grad_clipped_t,
                 adv_clip_frac_t,
+                tot_teacher_t,
+                high.sum().float(),
+                (raw_adv_g.square() * high).sum(),
+                (high & (norm_adv_g.abs() > self.cfg.adv_clip)).sum().float(),
             ]
         ).cpu().tolist()
 
         update_s = time.perf_counter() - t1
-        inv = 1.0 / max(1, opt_steps)
+        inv = 1.0 / max(1, updated_rows)
         return TrainStats(
             loss_total=stats_vals[0] * inv,
             loss_pi=stats_vals[1] * inv,
@@ -512,12 +613,24 @@ class Learner:
             adv_clip_frac=float(stats_vals[9]),
             adv_rms=self.adv_rms,
             raw_adv_std=float(raw_adv_std),
-            grad_norm_pre=stats_vals[7] * inv,
-            grad_clip_rate=stats_vals[8] * inv,
+            grad_norm_pre=stats_vals[7] / max(1, opt_steps),
+            grad_clip_rate=stats_vals[8] / max(1, opt_steps),
             opt_steps=opt_steps,
+            updated_rows=updated_rows,
+            completed_epochs=updated_rows // N,
+            minibatch_sizes=batch_sizes,
+            minibatch_kl=batch_kls,
+            minibatch_grad_norm=batch_norms,
             kl_early_stopped=kl_stopped,
             old_v_s=old_v_s,
             update_s=update_s,
+            loss_teacher=stats_vals[10] * inv,
+            teacher_counts=labels.counts if labels else {},
+            teacher_s=teacher_s,
+            high_rows=int(stats_vals[11]),
+            high_value_rmse=(math.sqrt(stats_vals[12] / stats_vals[11]) * self.cfg.score_scale
+                             if stats_vals[11] else None),
+            high_adv_clip_frac=stats_vals[13] / stats_vals[11] if stats_vals[11] else None,
         )
 
     def publish(self) -> PolicyOnly:

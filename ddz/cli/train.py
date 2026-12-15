@@ -1,8 +1,11 @@
 from __future__ import annotations
 
 import argparse
-from dataclasses import replace
+from dataclasses import asdict, replace
+from hashlib import file_digest, sha256
 import json
+import os
+import struct
 from pathlib import Path
 import signal
 import time
@@ -13,18 +16,58 @@ import torch
 from torch.utils.tensorboard import SummaryWriter
 import yaml
 
+from ddz import _ddz_cpp
 from ddz.bots import HeuristicBot
 from ddz.env.rules import load_rule_spec
 from ddz.nn.model import Model, load_arch_config
 from ddz.obs.schema import encoder_hash
 from ddz.train.checkpoint import load_checkpoint, save_checkpoint, save_policy_only
 from ddz.train.collector import Collector
+from ddz.train.curriculum import TrainingPlan
 from ddz.train.eval_fast import evaluate_paired_vs_bot
-from ddz.train.league import LeaguePool
+from ddz.train.faults import LivenessFault
+from ddz.train.league import DEAL_SCHEME, LeaguePool
 from ddz.train.learner import Learner, LearnerConfig
 
 
+def configure_training(args, learner, generation):
+    """Resume the original schedule unless its parameters explicitly change."""
+    keys = ("kl_stop", "mask_value", "high_value_weight", "teacher_coef",
+            "teacher_rows", "opening_weight", "partner_weight")
+    old = learner.plan
+    if not old and all(getattr(args, key) is None for key in (*keys, "lr_final", "lr_decay_gens")):
+        return None
+    cfg = learner.cfg
+    plan = old or TrainingPlan(generation, cfg.lr, cfg.lr, 0, cfg.kl_stop,
+                               cfg.adv_clip, teacher_seed=args.seed)
+    overrides = {k: getattr(args, k) for k in (*keys, "adv_clip") if getattr(args, k) is not None}
+    if args.teacher_coef == 0:
+        overrides.setdefault("opening_weight", 1.)
+        overrides.setdefault("partner_weight", 1.)
+    lr = args.lr if args.lr is not None else plan.lr
+    decay = args.lr_decay_gens if args.lr_decay_gens is not None else plan.decay_gens
+    final = args.lr_final if args.lr_final is not None else (plan.lr_final if decay else lr)
+    if (lr, final, decay) != (plan.lr, plan.lr_final, plan.decay_gens):
+        overrides.update(start=generation, lr=lr, lr_final=final, decay_gens=decay)
+    if decay and final == lr:
+        raise ValueError("For decay specify --lr-final below the initial learning rate")
+    plan = replace(plan, **overrides)
+    learner.configure_plan(plan)
+    if not plan.teacher_coef:
+        return None
+    if generation < args.freeze_backbone_gens:
+        raise ValueError("Cannot distill with a frozen play policy")
+    from ddz.eval.douzero import DouZero
+    # Upstream module initialization consumes CPU randomness before loading its weights.
+    with torch.random.fork_rng(devices=[]):
+        return DouZero("douzero-adp", learner.device)
+
+
 def train_main(args: argparse.Namespace) -> None:
+    if args.deterministic:
+        # Must precede the first CUDA context/handle creation.
+        os.environ["CUBLAS_WORKSPACE_CONFIG"] = ":4096:8"
+        torch.use_deterministic_algorithms(True)
     torch.set_num_threads(1)
 
     with Path(args.config).open("r", encoding="utf-8") as f:
@@ -41,7 +84,13 @@ def train_main(args: argparse.Namespace) -> None:
         args.device if args.device != "auto" else ("cuda" if torch.cuda.is_available() else "cpu")
     )
     run_dir = Path(args.run_dir)
-    run_dir.mkdir(parents=True, exist_ok=True)
+    latest = run_dir / "ckpt_latest.pt"
+    if latest.exists() and (not args.resume or Path(args.resume).resolve() != latest.resolve()):
+        raise ValueError(f"Refusing to replace {latest}. Resume it or select a new --run-dir.")
+    if args.resume and args.init:
+        raise ValueError("--resume and --init are mutually exclusive")
+    if args.save_interval <= 0 or args.snapshot_interval <= 0:
+        raise ValueError("Save and snapshot intervals must be positive")
 
     # Save run manifest for reproducibility (SPEC Section 7.1)
     manifest = {
@@ -52,10 +101,13 @@ def train_main(args: argparse.Namespace) -> None:
         "history_id": arch_cfg.history_id,
         "encoder_hash": encoder_hash(),
         "device": str(device),
+        "hardware": torch.cuda.get_device_name(device) if device.type == "cuda" else "cpu",
+        "torch_version": str(torch.__version__),
+        "cuda_version": torch.version.cuda,
+        "engine_sha256": sha256(Path(_ddz_cpp.__file__).read_bytes()).hexdigest(),
         "hw_config": hw,
         "seed": args.seed,
     }
-    (run_dir / "manifest.json").write_text(json.dumps(manifest, indent=2), encoding="utf-8")
 
     torch.manual_seed(args.seed)
     model = Model(arch_cfg)
@@ -99,7 +151,7 @@ def train_main(args: argparse.Namespace) -> None:
         max_recent_anchors=8,
         snapshot_interval=int(args.snapshot_interval),
         active_anchors_per_gen=int(hw.get("active_anchors_per_gen", 2)),
-        seed=args.seed + 3,
+        seed=args.seed,
     )
 
     generation = 0
@@ -112,30 +164,100 @@ def train_main(args: argparse.Namespace) -> None:
     best_eval_score = float("-inf")
 
     if args.resume:
-        ckpt = load_checkpoint(Path(args.resume), learner, load_optimizer=True)
-        for pg in learner.optimizer.param_groups:
-            pg["lr"] = learner_cfg.lr
+        # Hash and load from the same open file even if another process
+        # publishes a newer checkpoint by atomic rename.
+        with Path(args.resume).open("rb") as source:
+            manifest["resume_sha256"] = file_digest(source, "sha256").hexdigest()
+            source.seek(0)
+            ckpt = load_checkpoint(source, learner, rule_id=rule.rule_id,
+                                   collector=collector, league=league)
+        manifest["resume_schema"] = ckpt["schema"]
+        if ckpt["schema"] == "ddz_ckpt_v1.2":
+            print("[Migration] Legacy checkpoint lacks sampling, shuffle and league state. "
+                  "Starting new streams and one anchor at the saved episode boundary.", flush=True)
         generation = int(ckpt["generation"])
         next_episode_id = int(ckpt["next_episode_id"])
         total_rows = int(ckpt["total_rows"])
         total_episodes = int(ckpt["total_episodes"])
-        episodes_per_gen = int(ckpt.get("episodes_per_gen", episodes_per_gen))
-        best_eval_score = float(ckpt.get("extra", {}).get("best_eval_score", best_eval_score))
+        episodes_per_gen = int(args.episodes_per_gen or ckpt["episodes_per_gen"])
+        if (run_dir / "heuristic_best.pt").exists():
+            best_eval_score = float(ckpt.get("extra", {}).get("best_eval_score", best_eval_score))
         print(f"[Resume] Loaded {args.resume} at gen={generation}, total_rows={total_rows:,}")
     elif args.init:
         # Stage 1 -> Stage 2 transfer: load weights, zero-init bid head output (SPEC Section 7)
-        ckpt = torch.load(str(args.init), map_location=device, weights_only=False)
+        with Path(args.init).open("rb") as source:
+            manifest["init_sha256"] = file_digest(source, "sha256").hexdigest()
+            source.seek(0)
+            ckpt = torch.load(source, map_location=device, weights_only=False)
         learner.model.load_state_dict(ckpt.get("model", ckpt), strict=False)
         if args.zero_init_bid:
             learner.model.bid_head.zero_init_output()
         print(f"[Init] Warm-started from {args.init} (zero_init_bid={args.zero_init_bid})")
 
-    # Register initial anchor in league
-    league.add_anchor(learner.publish(), generation=generation)
+    if args.resume or args.init:
+        del ckpt
+    if not args.resume:
+        league.add_anchor(learner.publish(), generation=generation)
+    if args.max_gens > 0 and generation >= args.max_gens:
+        print(f"[Done] Already at gen={generation}. No files written.")
+        return
+    teacher = configure_training(args, learner, generation)
+    if learner.plan:
+        manifest["training_plan"] = asdict(learner.plan)
+        manifest["teacher"] = teacher.meta if teacher else None
+    for pg in learner.optimizer.param_groups:
+        pg["lr"] = learner.plan.rate(generation + 1) if learner.plan else learner_cfg.lr
+    # A v1.4+ resume inherits sampler and league settings. Command-line overrides
+    # are applied after restoration, before any file in the run is changed.
+    sampler = collector.sampling_options()
+    for key in sampler:
+        if getattr(args, key) is not None:
+            sampler[key] = getattr(args, key)
+    if args.cuda_graphs and args.incremental_gru is None:
+        sampler["incremental_gru"] = True
+    collector.configure_sampling(sampler, arch_cfg.uses_gru)
+    if (args.long_league or args.milestone or args.challenger
+            or args.milestone_interval is not None or args.milestone_capacity is not None):
+        league.enable_long(args.milestone_interval if args.milestone_interval is not None
+                           else league.milestone_interval or 2000,
+                           args.milestone_capacity if args.milestone_capacity is not None
+                           else league.milestone_capacity or 8)
+        if args.milestone or args.challenger:
+            template = learner.publish()
+            for path in args.milestone:
+                league.import_opponent(path, template, rule.rule_id, generation)
+            if args.challenger:
+                league.import_opponent(args.challenger, template, rule.rule_id, generation, challenger=True)
+            del template
+    manifest.update(rule_spec=asdict(rule), learner_config=asdict(learner_cfg),
+                    start_generation=generation, start_episode_id=next_episode_id,
+                    deal_scheme=DEAL_SCHEME, args=vars(args), sampler=sampler, league=league.describe())
+    run_dir.mkdir(parents=True, exist_ok=True)
+    manifest_text = json.dumps(manifest, indent=2)
+    (run_dir / "manifest.json").write_text(manifest_text, encoding="utf-8")
+    with (run_dir / "sessions.jsonl").open("a", encoding="utf-8") as f:
+        f.write(json.dumps(manifest) + "\n")
 
     writer = SummaryWriter(log_dir=str(run_dir / "tb"))
     metrics_path = run_dir / "metrics.jsonl"
     heuristic_eval_bot = HeuristicBot(seed=99999)
+
+    def checked_call(stage, fn, *pos, **kwargs):
+        try:
+            return fn(*pos, **kwargs)
+        except LivenessFault as fault:
+            path = fault.save(run_dir / "faults", generation=generation, stage=stage,
+                              anchors={pid: v["generation"] for pid, v in league.describe()["versions"].items()})
+            writer.close()
+            raise RuntimeError(f"Invalid {stage} at gen={generation}. See {path}") from fault
+
+    def save_latest():
+        save_checkpoint(
+            latest, learner, rule.rule_id, generation, next_episode_id,
+            total_rows, total_episodes, episodes_per_gen,
+            extra={"best_eval_score": best_eval_score}, collector=collector, league=league,
+        )
+        save_policy_only(run_dir / "policy_latest.pt", learner.publish(), rule.rule_id, generation, total_rows)
 
     stop_requested = False
 
@@ -158,14 +280,21 @@ def train_main(args: argparse.Namespace) -> None:
         f"adv_clip={learner_cfg.adv_clip} | target_rows=[{target_rows_min},{target_rows_max}]"
     )
     print("=" * 84, flush=True)
+    print(f"Sampler={sampler} | milestone_interval={league.milestone_interval} | "
+          f"milestones={[a.generation for a in league.milestones]} | "
+          f"challenger={league.challenger.generation if league.challenger else None}", flush=True)
+    if learner.plan:
+        print(f"Training plan={learner.plan}", flush=True)
 
     t_run_start = time.perf_counter()
     last_ckpt_time = t_run_start
+    last_saved_gen = generation
     redeal_zero_bootstrap = rule.redeal_target == "zero_bootstrap"
 
     # Initial gen-0 baseline evaluation vs HeuristicBot
     if args.eval_interval > 0 and generation == 0:
-        ev0 = evaluate_paired_vs_bot(
+        ev0 = checked_call(
+            "evaluation", evaluate_paired_vs_bot,
             learner.publish(), heuristic_eval_bot, device, rule_id=rule.rule_id, num_seeds=args.eval_seeds
         )
         print(
@@ -183,6 +312,8 @@ def train_main(args: argparse.Namespace) -> None:
         if args.max_hours > 0 and (time.perf_counter() - t_run_start) >= args.max_hours * 3600.0:
             break
 
+        if device.type == "cuda":
+            torch.cuda.reset_peak_memory_stats(device)
         gen_t0 = time.perf_counter()
         generation += 1
 
@@ -195,16 +326,18 @@ def train_main(args: argparse.Namespace) -> None:
         plan, next_episode_id = league.build_generation_plan(
             episodes_per_gen, rule.rule_id, next_episode_id
         )
-        batch, cstats = collector.collect(
+        batch, cstats = checked_call(
+            "collection", collector.collect,
             plan=plan,
             policies=policy_map,
             full_history=arch_cfg.uses_gru,
             hist_cap=16,
             redeal_zero_bootstrap=redeal_zero_bootstrap,
         )
+        league_stats = league.outcomes(collector.pool.episode_results(include_actions=False), generation - 1)
 
         # 2. MC-PPO update
-        tstats = learner.update(batch)
+        tstats = learner.update(batch, generation=generation, teacher=teacher)
         if device.type == "cuda":
             torch.cuda.synchronize()
         gen_wall = time.perf_counter() - gen_t0
@@ -214,7 +347,7 @@ def train_main(args: argparse.Namespace) -> None:
         rows_per_s = cstats.num_rows / max(1e-6, gen_wall)
         dec_per_s = cstats.total_decisions_all_seats / max(1e-6, gen_wall)
 
-        # Adapt NEXT generation's episode count to stay inside [8192, 16384] valid rows (SPEC 4.2)
+        # Adapt the next generation to the configured range of valid rows.
         if cstats.num_episodes > 0 and cstats.num_rows > 0:
             rows_per_ep = cstats.num_rows / cstats.num_episodes
             target_mid = 0.5 * (target_rows_min + target_rows_max)
@@ -236,7 +369,7 @@ def train_main(args: argparse.Namespace) -> None:
             f"gen={generation:5d} | rows={cstats.num_rows:5d} ({total_rows/1e6:6.2f}M) | "
             f"{rows_per_s:6.0f} row/s ({dec_per_s:6.0f} dec/s) | "
             f"L_pi={tstats.loss_pi:+.4f} L_v={tstats.loss_v:.3f} L_b={tstats.loss_b:.3f} "
-            f"ent={tstats.entropy:.3f} kl={tstats.approx_kl:.4f}{kl_tag} | "
+            f"ent={tstats.entropy:.3f} kl={tstats.approx_kl:.4f}{kl_tag} lr={learner.optimizer.param_groups[0]['lr']:.3g} | "
             f"rms={tstats.adv_rms:.2f} aclip={tstats.adv_clip_frac*100:.1f}% gnorm={tstats.grad_norm_pre:.2f} | "
             f"redeal={cstats.total_redeals} bomb={cstats.total_bombs} | "
             f"VRAM={vram_gib:.2f}G RSS={rss_gib:.2f}G",
@@ -255,11 +388,32 @@ def train_main(args: argparse.Namespace) -> None:
             "rows_per_s": rows_per_s,
             "dec_per_s": dec_per_s,
             "collect_s": cstats.wall_s,
+            "gather_s": cstats.gather_s,
+            "infer_s": cstats.infer_s,
+            "step_s": cstats.step_s,
+            "replay_s": cstats.replay_s,
+            "infer_batches": cstats.infer_batches,
+            "graph_batches": cstats.graph_batches,
+            "decisions": cstats.total_decisions_all_seats,
+            "forced_decisions": cstats.forced_decisions,
+            "forced_train_rows": cstats.forced_train_rows,
+            "network_decisions": cstats.network_decisions,
+            "history_positions": cstats.history_positions,
+            "league": league_stats,
             "old_v_s": tstats.old_v_s,
             "update_s": tstats.update_s,
             "loss_pi": tstats.loss_pi,
             "loss_v": tstats.loss_v,
             "loss_b": tstats.loss_b,
+            "lr": learner.optimizer.param_groups[0]["lr"],
+            "teacher_s": tstats.teacher_s,
+            "teacher_counts": tstats.teacher_counts,
+            "loss_teacher": tstats.loss_teacher,
+            "high_rows": tstats.high_rows,
+            "high_value_rmse": tstats.high_value_rmse,
+            "high_adv_clip_frac": tstats.high_adv_clip_frac,
+            "raw_adv_std": tstats.raw_adv_std,
+            "grad_clip_rate": tstats.grad_clip_rate,
             "entropy": tstats.entropy,
             "approx_kl": tstats.approx_kl,
             "ppo_clip_frac": tstats.ppo_clip_frac,
@@ -268,6 +422,21 @@ def train_main(args: argparse.Namespace) -> None:
             "grad_norm_pre": tstats.grad_norm_pre,
             "opt_steps": tstats.opt_steps,
             "kl_early_stopped": tstats.kl_early_stopped,
+            "stop_kl": tstats.minibatch_kl[-1] if tstats.kl_early_stopped else None,
+            "minibatch_sizes": tstats.minibatch_sizes,
+            "minibatch_kl": tstats.minibatch_kl,
+            "minibatch_grad_norm": tstats.minibatch_grad_norm,
+            "updated_rows": tstats.updated_rows,
+            "completed_epochs": tstats.completed_epochs,
+            "effective_epochs": tstats.updated_rows / cstats.num_rows,
+            "plan_sha256": sha256(b"".join(
+                struct.pack("<QQiii", ep.episode_id, ep.seed, *ep.seat_policy) for ep in plan
+            )).hexdigest(),
+            "first_episode_id": plan[0].episode_id,
+            "next_episode_id": next_episode_id,
+            "liveness_faults": cstats.num_liveness_faults,
+            "peak_allocated_gib": torch.cuda.max_memory_allocated(device) / 2**30 if device.type == "cuda" else 0,
+            "peak_reserved_gib": torch.cuda.max_memory_reserved(device) / 2**30 if device.type == "cuda" else 0,
             "redeals": cstats.total_redeals,
             "springs": cstats.total_springs,
             "bombs": cstats.total_bombs,
@@ -277,13 +446,18 @@ def train_main(args: argparse.Namespace) -> None:
         }
         for k in (
             "rows_per_s", "dec_per_s", "loss_pi", "loss_v", "loss_b",
-            "entropy", "approx_kl", "adv_rms", "adv_clip_frac", "grad_norm_pre",
+            "lr", "loss_teacher", "teacher_s", "entropy", "approx_kl", "adv_rms", "adv_clip_frac",
+            "grad_norm_pre", "effective_epochs", "peak_reserved_gib",
         ):
             writer.add_scalar(f"train/{k}", rec[k], generation)
+        for key in ("high_value_rmse", "high_adv_clip_frac"):
+            if rec[key] is not None:
+                writer.add_scalar(f"train/{key}", rec[key], generation)
 
         # Periodic paired evaluation vs HeuristicBot
         if args.eval_interval > 0 and (generation % args.eval_interval == 0):
-            ev = evaluate_paired_vs_bot(
+            ev = checked_call(
+                "evaluation", evaluate_paired_vs_bot,
                 learner.publish(), heuristic_eval_bot, device,
                 rule_id=rule.rule_id, num_seeds=args.eval_seeds,
             )
@@ -296,8 +470,8 @@ def train_main(args: argparse.Namespace) -> None:
             star = ""
             if ev.mean_diff > best_eval_score:
                 best_eval_score = ev.mean_diff
-                save_policy_only(run_dir / "champion.pt", learner.publish(), rule.rule_id, generation, total_rows)
-                star = " ★ NEW CHAMPION"
+                save_policy_only(run_dir / "heuristic_best.pt", learner.publish(), rule.rule_id, generation, total_rows)
+                star = " ★ HEURISTIC BEST"
             print(
                 f"  [Eval gen={generation} vs HeuristicBot] paired_diff={ev.mean_diff:+.2f} "
                 f"[{ev.ci_low:+.2f}, {ev.ci_high:+.2f}] | win={ev.win_rate_a*100:.1f}% "
@@ -311,16 +485,8 @@ def train_main(args: argparse.Namespace) -> None:
         # Atomic checkpoint save on interval or every 30 minutes wall clock (SPEC Section 4.2)
         now = time.perf_counter()
         if (generation % args.save_interval == 0) or (now - last_ckpt_time >= 1800.0):
-            save_checkpoint(
-                run_dir / "ckpt_latest.pt",
-                learner, rule.rule_id, generation, next_episode_id,
-                total_rows, total_episodes, episodes_per_gen,
-                extra={"best_eval_score": best_eval_score},
-            )
-            save_policy_only(
-                run_dir / "policy_latest.pt",
-                learner.publish(), rule.rule_id, generation, total_rows,
-            )
+            save_latest()
+            last_saved_gen = generation
             last_ckpt_time = now
 
         # Permanent milestone policy archive (independent of frequent overwrite saves)
@@ -330,17 +496,8 @@ def train_main(args: argparse.Namespace) -> None:
                 learner.publish(), rule.rule_id, generation, total_rows,
             )
 
-    # Final atomic save on exit
-    save_checkpoint(
-        run_dir / "ckpt_latest.pt",
-        learner, rule.rule_id, generation, next_episode_id,
-        total_rows, total_episodes, episodes_per_gen,
-        extra={"best_eval_score": best_eval_score},
-    )
-    save_policy_only(
-        run_dir / "policy_latest.pt",
-        learner.publish(), rule.rule_id, generation, total_rows,
-    )
+    if generation != last_saved_gen:
+        save_latest()
     writer.close()
     print(f"[Done] Saved final checkpoint at gen={generation}, total_rows={total_rows:,} -> {run_dir}", flush=True)
 
@@ -358,9 +515,32 @@ def main(argv: Sequence[str] | None = None) -> None:
     parser.add_argument("--envs-per-thread", type=int, default=0)
     parser.add_argument("--episodes-per-gen", type=int, default=0)
     parser.add_argument("--lr", type=float, default=None)
+    parser.add_argument("--lr-final", type=float, help="Cosine schedule floor")
+    parser.add_argument("--lr-decay-gens", type=int, help="Updates from initial lr to floor (0 disables decay)")
+    parser.add_argument("--kl-stop", type=float, help="Reject PPO minibatches exceeding this KL")
+    parser.add_argument("--mask-value", action=argparse.BooleanOptionalAction,
+                        help="Constrain PLAY value bins to current seat payout times powers of two")
+    parser.add_argument("--high-value-weight", type=float, help="Critic weight for PLAY at public multiplier >=4")
+    parser.add_argument("--teacher-coef", type=float, help="Auxiliary DouZero-ADP play cross-entropy coefficient")
+    parser.add_argument("--teacher-rows", type=int, help="Maximum teacher labels per generation (default 4096)")
+    parser.add_argument("--opening-weight", type=float, help="Teacher weight for landlord opening leads")
+    parser.add_argument("--partner-weight", type=float, help="Teacher weight when responding to partner")
     parser.add_argument("--entropy-coef", type=float, default=None)
     parser.add_argument("--adv-clip", type=float, default=None)
     parser.add_argument("--snapshot-interval", type=int, default=50)
+    parser.add_argument("--long-league", action="store_true", help="Mix older opponents with recent snapshots")
+    parser.add_argument("--milestone", action="append", default=[], metavar="POLICY",
+                        help="Add a frozen historical policy to the long league (repeatable)")
+    parser.add_argument("--challenger", metavar="POLICY",
+                        help="Designate a frozen opponent for 25%% of long slots when alternatives exist")
+    parser.add_argument("--milestone-interval", type=int, help="Multiple of snapshot interval (default 2000)")
+    parser.add_argument("--milestone-capacity", type=int, help="Archived models retained in memory (default 8)")
+    parser.add_argument("--incremental-gru", action=argparse.BooleanOptionalAction,
+                        help="Cache each observer's GRU state during frozen sampling")
+    parser.add_argument("--skip-forced", action=argparse.BooleanOptionalAction,
+                        help="Skip sole legal decisions in inference, keep their training rows")
+    parser.add_argument("--cuda-graphs", action=argparse.BooleanOptionalAction,
+                        help="Replay bucketed sampling graphs on CUDA (implies incremental GRU)")
     parser.add_argument("--save-interval", type=int, default=100)
     parser.add_argument(
         "--archive-interval",
@@ -374,9 +554,11 @@ def main(argv: Sequence[str] | None = None) -> None:
     parser.add_argument("--zero-init-bid", action="store_true")
     parser.add_argument("--init", type=str, default=None)
     parser.add_argument("--resume", type=str, default=None)
-    parser.add_argument("--max-gens", type=int, default=0, help="0 = run indefinitely until stopped")
+    parser.add_argument("--max-gens", type=int, default=0, help="Absolute generation limit, including generations before resume (0 = unlimited)")
     parser.add_argument("--max-hours", type=float, default=0.0, help="0 = no time limit")
     parser.add_argument("--no-compile", action="store_true", help="Disable torch.compile fusion")
+    parser.add_argument("--deterministic", action="store_true",
+                        help="Require deterministic PyTorch kernels for same-machine replay checks")
     parser.add_argument("--seed", type=int, default=2026)
     args = parser.parse_args(argv)
     train_main(args)

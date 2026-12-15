@@ -124,7 +124,7 @@ void BatchedRollout::init(
         }
     };
 
-    int nt = std::min(num_threads_, std::max(1, total / 8));
+    int nt = std::min(num_threads_, std::max(1, total / 64));
     if (nt <= 1) {
         init_range(0, total);
     } else {
@@ -286,7 +286,7 @@ RolloutGatherBatch BatchedRollout::gather(bool full_history, int hist_cap) {
         }
     };
 
-    int nt = std::min(num_threads_, std::max(1, B / 16));
+    int nt = std::min(num_threads_, std::max(1, B / 96));
     if (nt <= 1) {
         encode_range(0, B);
     } else {
@@ -333,7 +333,7 @@ void BatchedRollout::step(
         }
     };
 
-    int nt = std::min(num_threads_, std::max(1, B / 16));
+    int nt = std::min(num_threads_, std::max(1, B / 96));
     if (nt <= 1) {
         step_range(0, B);
     } else {

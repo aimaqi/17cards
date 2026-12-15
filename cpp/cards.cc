@@ -26,7 +26,6 @@ RuleConfig make_rule_config(const std::string& rule_name) {
         cfg.has_auction = false;
         cfg.has_double = false;
         cfg.has_spring = false;
-        cfg.allow_dup_airplane_single_wings = false;
         cfg.max_redeals = DEFAULT_MAX_REDEALS;
         return cfg;
     }
@@ -35,7 +34,6 @@ RuleConfig make_rule_config(const std::string& rule_name) {
         cfg.has_auction = true;
         cfg.has_double = true;
         cfg.has_spring = true;
-        cfg.allow_dup_airplane_single_wings = false;
         cfg.max_redeals = DEFAULT_MAX_REDEALS;
         return cfg;
     }

@@ -3,7 +3,7 @@ rule_index: 1
 has_auction: true
 has_double: true
 has_spring: true
-allow_dup_airplane_single_wings: false
+allow_dup_airplane_single_wings: true
 score_scale: 16.0
 entropy_coef: 0.01
 redeal_target: zero_bootstrap

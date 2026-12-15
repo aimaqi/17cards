@@ -13,7 +13,7 @@ namespace ddz {
 namespace {
 
 constexpr int32_t INF_SCORE = 1000000000;
-constexpr size_t TT_SIZE = 1u << 19;  // 524,288 entries (~10 MiB per solver thread -> fits in 9950X3D L3!)
+constexpr size_t TT_SIZE = 1u << 16;  // 1 MiB per worker, reused within this root only
 constexpr size_t TT_MASK = TT_SIZE - 1;
 
 enum TTFlag : uint8_t {
@@ -79,6 +79,19 @@ struct EndgameState {
     std::array<int, 3> hand_sizes = {0, 0, 0};
     std::array<uint8_t, 3> play_turns = {0, 0, 0};
     std::array<uint8_t, 3> double_mult = {1, 1, 1};
+    int32_t fixed_magnitude = 0;
+
+    // If neither a multiplier nor spring can still occur, a win is optimal.
+    // Check each hand separately, as cards never change hands during play.
+    void detect_fixed_score() {
+        if (cfg.has_spring && (play_turns[landlord] < 2 ||
+             (!play_turns[(landlord + 1) % 3] && !play_turns[(landlord + 2) % 3]))) return;
+        for (const auto& hand : hands) {
+            if (hand[13] && hand[14]) return;
+            for (int r = 0; r < 13; ++r) if (hand[r] == 4) return;
+        }
+        fixed_magnitude = terminal_landlord_score(landlord);
+    }
 
     uint64_t hash_key() const noexcept {
         const auto& Z = zobrist();
@@ -128,21 +141,15 @@ public:
     bool timed_out() const noexcept { return aborted_; }
     uint64_t nodes() const noexcept { return nodes_; }
 
-    void clear_tt() {
-        std::fill(tt_.begin(), tt_.end(), TTEntry{});
+    bool expired() {
+        const auto now = std::chrono::steady_clock::now().time_since_epoch();
+        if (std::chrono::duration_cast<std::chrono::nanoseconds>(now).count() >= deadline_ns_)
+            aborted_ = true;
+        return aborted_;
     }
 
     int32_t search(const EndgameState& st, int32_t alpha, int32_t beta) {
-        if ((++nodes_ & 127u) == 0u) {
-            auto now_ns = std::chrono::duration_cast<std::chrono::nanoseconds>(
-                              std::chrono::steady_clock::now().time_since_epoch())
-                              .count();
-            if (now_ns >= deadline_ns_) {
-                aborted_ = true;
-                return 0;
-            }
-        }
-        if (aborted_) return 0;
+        if (aborted_ || ((++nodes_ & 127u) == 0u && expired())) return 0;
 
         const bool is_max = (st.current_seat == st.landlord);
         const uint64_t key = st.hash_key();
@@ -219,10 +226,12 @@ public:
 
             if (is_max) {
                 if (val > best) best = val;
+                if (st.fixed_magnitude && best == st.fixed_magnitude) break;
                 if (best > alpha) alpha = best;
                 if (alpha >= beta) break;
             } else {
                 if (val < best) best = val;
+                if (st.fixed_magnitude && best == -st.fixed_magnitude) break;
                 if (best < beta) beta = best;
                 if (alpha >= beta) break;
             }
@@ -317,11 +326,17 @@ EndgameBatchResult solve_endgame_worlds(
             std::memcpy(base.hands[rel2].data(), wptr + 1 * NUM_RANKS, NUM_RANKS);
             for (int s = 0; s < 3; ++s) base.hand_sizes[s] = hand_count(base.hands[s]);
 
-            // Share TT across all K root candidates inside the SAME deterministic world w!
-            solver.clear_tt();
+            // All varying state (including all three hands) is in hash_key.
+            // Rule, landlord, robs and doubles are invariant in this invocation.
+            base.detect_fixed_score();
 
             bool world_ok = true;
             for (int k = 0; k < K; ++k) {
+                if (solver.expired()) {
+                    any_aborted.store(true, std::memory_order_relaxed);
+                    world_ok = false;
+                    break;
+                }
                 const ActionRec& mv = candidates[k];
                 EndgameState nxt = base;
                 int s = root.root_seat;

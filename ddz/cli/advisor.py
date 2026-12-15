@@ -14,6 +14,7 @@ from ddz.nn.export import PolicyOnly
 from ddz.nn.model import ArchConfig, Model, load_arch_config
 from ddz.search.deadline import SearchDecision, SearchPolicy, load_search_profile
 from ddz.search.sampler import summarize_belief
+from ddz.search.watchdog import TimedSearch
 
 # Online advisor compact display: X = 小王, D = 大王
 ADVISOR_RANK_NAMES: Tuple[str, ...] = (
@@ -127,6 +128,7 @@ def _print_advice(
 ) -> None:
     mode_cn = {
         "unique": "唯一合法招",
+        "maximal_finish": "公开信息已确认，本手出完可得最高分",
         "bid_policy": "神经网络叫抢决策",
         "policy_only": "纯策略直出",
         "rollout": f"蒙特卡洛模拟 ({dec.worlds_completed}世界)",
@@ -146,6 +148,14 @@ def _print_advice(
             key=lambda c: (c.action == dec.action, c.j_score, c.prior_prob),
             reverse=True,
         )
+        if dec.focus == "opening" and dec.worlds_completed:
+            print(f"      地主首攻已比较 {len(ranked)} 种出法")
+        elif dec.focus == "partner" and dec.worlds_completed:
+            give = next((c for c in ranked if c.action.kind == ActionKind.PASS), None)
+            take = next((c for c in ranked if c.action.kind != ActionKind.PASS), None)
+            if give and take:
+                print(f"      农民配合  让牌 {give.mean_score:+.2f} 分 | "
+                      f"接牌 {_fmt_action(take.action)} {take.mean_score:+.2f} 分（模拟均分）")
         print("      前 4 候选对比:")
         for c in ranked[:4]:
             mark = "*" if c.action == dec.action else " "
@@ -158,7 +168,7 @@ def _print_advice(
                 print(f"      {mark} {_fmt_action(c.action):<26s} | 概率 {c.prior_prob*100:5.1f}%")
 
     if show_belief and dec.beta_15x3 is not None and tracker.phase == Phase.PLAY:
-        bs = summarize_belief(view, dec.beta_15x3, num_worlds=128)
+        bs = summarize_belief(view, dec.beta_15x3, num_worlds=128, tau_b=dec.tau_b)
         if bs.feasible:
             print(
                 f"      【算牌透视】{_seat_name(1, tracker.landlord)}: "
@@ -194,22 +204,43 @@ def run_advisor(args: argparse.Namespace) -> None:
     )
     ckpt_path = Path(args.checkpoint)
     profile = load_search_profile(args.search_profile)
-    policy, model_label = load_policy_from_path(ckpt_path, args.arch, device)
-    search_pol = SearchPolicy(policy=policy, profile=profile, device=device)
-    search_pol.warmup()
+    isolated = profile.max_worlds > 0 and args.watchdog
+
+    def load_engine():
+        policy, label = load_policy_from_path(ckpt_path, args.arch, torch.device("cpu") if isolated else device)
+        if isolated:
+            engine = TimedSearch(policy, profile, device, args.finish_guard)
+        else:
+            engine = SearchPolicy(policy, profile, device=device, finish_guard=args.finish_guard)
+            engine.warmup()
+        return policy, label, engine
+
+    policy, model_label, search_pol = load_engine()
     rng = np.random.default_rng(args.seed)
 
     def reload_weights() -> None:
         nonlocal policy, model_label, search_pol
-        policy, model_label = load_policy_from_path(ckpt_path, args.arch, device)
-        search_pol = SearchPolicy(policy=policy, profile=profile, device=device)
-        search_pol.warmup()
+        previous = search_pol
+        policy, model_label, search_pol = load_engine()
+        if isolated:
+            previous.close()
         print(f"  [已热加载最新权重] {model_label}")
+
+    def analyze(view, legal):
+        result = search_pol.analyze(view, legal, rng=rng)
+        if isolated and search_pol.error:
+            print(f"  [搜索进程异常，已回退。按 r 重载] {search_pol.error}")
+        return result
 
     print("\n" + "#" * 72)
     print("  DDZ 网战实时 AI 指挥军师 (SPEC v1.2)")
     print(f"  当前模型: {model_label}")
+    if args.finish_guard:
+        print("  已启用终结手保护（仅在可证明本手出完已达个人最高分时触发）")
     print(f"  搜索档位: {profile.profile_id} (宽度={profile.root_width}, 世界={profile.max_worlds}, 残局≤{profile.endgame_cards}张)")
+    if profile.opening_width or profile.partner_worlds:
+        print(f"  专项搜索  地主首攻最多 {profile.opening_width} 候选、{profile.opening_worlds} 个样本"
+              f" | 农民跟同伴最多 {profile.partner_worlds} 个样本")
     print("  快捷指令: 回车=直接采纳AI建议/对方不出 | undo=撤回上一步 | r=热加载最新训练权重 | q=退出")
     print("  牌面简写: 3-9, 0/T/10=10, J, Q, K, A, 2, X=小王, D=大王  (例: 3345567890JQKA2XD，不分大小写)")
     print("#" * 72)
@@ -247,7 +278,7 @@ def run_advisor(args: argparse.Namespace) -> None:
                         _print_hud(tracker)
                         view = tracker.build_policy_view(full_history=policy.cfg.uses_gru)
                         leg = tracker.legal_for_me()
-                        dec = search_pol.analyze(view, leg, rng=rng)
+                        dec = analyze(view, leg)
                         _print_advice(tracker, view, dec, show_belief=False)
                         ai_yes = dec.action.kind in (ActionKind.CALL, ActionKind.ROB)
                         raw = input(
@@ -296,7 +327,7 @@ def run_advisor(args: argparse.Namespace) -> None:
                     _print_hud(tracker)
                     view = tracker.build_policy_view(full_history=policy.cfg.uses_gru)
                     leg = tracker.legal_for_me()
-                    dec = search_pol.analyze(view, leg, rng=rng)
+                    dec = analyze(view, leg)
                     _print_advice(tracker, view, dec, show_belief=False)
                     while True:
                         raw = input(
@@ -324,7 +355,7 @@ def run_advisor(args: argparse.Namespace) -> None:
                         _print_hud(tracker)
                         view = tracker.build_policy_view(full_history=policy.cfg.uses_gru)
                         leg = tracker.legal_for_me()
-                        dec = search_pol.analyze(view, leg, rng=rng)
+                        dec = analyze(view, leg)
                         _print_advice(tracker, view, dec, show_belief=True)
 
                         while True:
@@ -411,6 +442,9 @@ def run_advisor(args: argparse.Namespace) -> None:
 
     except (KeyboardInterrupt, EOFError):
         print("\n已退出网战 AI 指挥军师。")
+    finally:
+        if isolated:
+            search_pol.close()
 
 
 def main(argv: Sequence[str] | None = None) -> None:
@@ -418,18 +452,22 @@ def main(argv: Sequence[str] | None = None) -> None:
     parser.add_argument(
         "--checkpoint",
         type=str,
-        default="runs/classic_large_v1/champion.pt",
-        help="模型权重路径（默认自动加载最新 champion.pt，也可换 policy_latest.pt）",
+        default="runs/classic_large_v1/policy_latest.pt",
+        help="模型权重路径（默认加载最新 policy_latest.pt）",
     )
     parser.add_argument("--arch", choices=["large_v1", "small_v1"], default="large_v1")
     parser.add_argument("--rule", choices=["classic_rob_v1", "dz_fixed_v1"], default="classic_rob_v1")
     parser.add_argument(
         "--search-profile",
-        choices=["standard3", "fast2", "none"],
+        choices=["focus3", "adaptive3", "standard3", "fast2", "none"],
         default="standard3",
-        help="搜索预算档位：standard3 (3秒强搜索), fast2 (2秒快搜), none (纯策略瞬出)",
+        help="focus3 (三秒首攻和农民配合), adaptive3 (三秒批量搜索), standard3 (三秒), fast2 (两秒), none (纯策略)",
     )
+    parser.add_argument("--watchdog", action=argparse.BooleanOptionalAction, default=True,
+                        help="在独立进程中执行搜索，超时保留最近的完整决策")
     parser.add_argument("--device", type=str, default="auto")
+    parser.add_argument("--finish-guard", action="store_true",
+                        help="当公开信息可证明本手出完已达最高分时直接出完")
     parser.add_argument("--seed", type=int, default=2026)
     args = parser.parse_args(argv)
     run_advisor(args)

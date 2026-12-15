@@ -79,7 +79,7 @@ struct RuleConfig {
     bool has_auction = true;
     bool has_double = true;
     bool has_spring = true;
-    bool allow_dup_airplane_single_wings = false;
+    bool allow_dup_airplane_single_wings = true;  // e.g. 333444 + 55
     uint32_t max_redeals = DEFAULT_MAX_REDEALS;
 };
 
@@ -193,11 +193,9 @@ struct AuctionState {
     uint8_t robs = 0;
     uint8_t call_asked = 0;  // 0..3
     std::array<bool, 3> declined_call = {false, false, false};
-    std::array<int8_t, 2> rob_queue = {SEAT_NONE, SEAT_NONE};
+    std::array<int8_t, 3> rob_queue = {SEAT_NONE, SEAT_NONE, SEAT_NONE};
     uint8_t rob_queue_len = 0;
     uint8_t rob_queue_pos = 0;
-    bool in_rerob = false;
-    bool anyone_robbed = false;
     std::array<BidEntry, 4> bid_log{};
     uint8_t bid_log_len = 0;
 

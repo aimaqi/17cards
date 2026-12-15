@@ -2,7 +2,6 @@
 
 #include "ddz_core.h"
 
-#include <atomic>
 #include <condition_variable>
 #include <functional>
 #include <mutex>
@@ -32,6 +31,7 @@ struct CompletedEpisode {
     std::vector<LoggedStep> steps;
     std::array<int64_t, 3> final_reward = {0, 0, 0};
     uint32_t redeal_count = 0;
+    int8_t landlord = SEAT_NONE;
     bool liveness_fault = false;
     bool spring = false;
     uint8_t bombs = 0;
@@ -48,6 +48,7 @@ struct PolicyBatch {
 
     std::vector<int32_t> slot_ids;   // [B]
     std::vector<int32_t> seats;      // [B]
+    std::vector<int32_t> hist_start; // incremental sampling only, prefix already consumed by this seat
     std::vector<uint8_t> cards;      // [B * 7 * 15]
     std::vector<uint8_t> pub;        // [B * 109]
     std::vector<uint8_t> hist;       // [B * H * 20]
@@ -113,10 +114,12 @@ public:
     EnvPool(int num_threads, int envs_per_thread, bool pin_cores = true);
     ~EnvPool() = default;
 
-    void reset_generation(const std::vector<EpisodeSpec>& plan);
+    void reset_generation(const std::vector<EpisodeSpec>& plan,
+                          bool incremental = false, bool defer_forced = false);
     bool is_done() const noexcept;
     int active_count() const noexcept;
     int completed_count() const noexcept;
+    const std::vector<CompletedEpisode>& completed() const noexcept { return completed_; }
     int total_planned() const noexcept { return static_cast<int>(plan_.size()); }
 
     // Gather all currently pending decisions across active slots, grouped by policy_id.
@@ -141,9 +144,11 @@ public:
 private:
     struct Slot {
         bool active = false;
+        StepOutput result{};
         Table table{};
         EpisodeSpec spec{};
         std::vector<LoggedStep> log_steps;
+        std::array<int32_t, 3> history_cursor{};
 
         // Cached legal actions for currently pending seats (up to 3 in PHASE_DOUBLE)
         std::array<bool, 3> seat_pending = {false, false, false};
@@ -159,11 +164,11 @@ private:
 
     ThreadPool pool_;
     int num_slots_ = 0;
+    bool incremental_ = false;
+    bool defer_forced_ = false;
     std::vector<Slot> slots_;
     std::vector<EpisodeSpec> plan_;
-    std::atomic<size_t> next_plan_idx_{0};
-
-    std::mutex completed_mu_;
+    size_t next_plan_idx_ = 0;
     std::vector<CompletedEpisode> completed_;
 };
 

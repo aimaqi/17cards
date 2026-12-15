@@ -8,7 +8,8 @@ import torch
 from ddz import _ddz_search_cpp
 from ddz.env.types import ActorBatch, CSR, PolicyView
 from ddz.nn.export import PolicyOnly
-from ddz.obs.csr import segment_log_softmax, segment_owner
+from ddz.nn.history_cache import HistoryCache
+from ddz.obs.csr import segment_owner
 
 
 def _deterministic_gumbel_sample(
@@ -16,6 +17,7 @@ def _deterministic_gumbel_sample(
     offsets: torch.Tensor,
     step_seeds: np.ndarray,
     temperature: float,
+    owner: torch.Tensor | None = None,
 ) -> np.ndarray:
     """Vectorized GPU Gumbel-max sampling using deterministic per-(world, ply, seat) CRN seeds.
 
@@ -25,7 +27,8 @@ def _deterministic_gumbel_sample(
     B = offsets.shape[0] - 1
     A = logits.shape[0]
     x = logits.float()
-    owner = segment_owner(offsets)
+    if owner is None:
+        owner = segment_owner(offsets, total_actions=A)
 
     if temperature <= 0.0:
         score = x
@@ -42,7 +45,8 @@ def _deterministic_gumbel_sample(
         u = ((h & 0xFFFFFF).to(torch.float32) + 0.5) * (1.0 / 16777216.0)
         u = u.clamp(1e-7, 1.0 - 1e-7)
         gumbel = -torch.log(-torch.log(u))
-        score = segment_log_softmax(x / float(temperature), offsets) + gumbel
+        # The normalizer is constant within a row and cannot change argmax.
+        score = x / float(temperature) + gumbel
 
     seg_max = torch.full((B,), float("-inf"), device=x.device, dtype=torch.float32)
     seg_max.scatter_reduce_(0, owner, score, reduce="amax", include_self=True)
@@ -66,6 +70,7 @@ def run_rollout_batch(
     num_threads: int = 8,
     max_states_per_forward: int = 1024,
     max_actions_per_forward: int = 32768,
+    incremental_gru: bool = True,
 ) -> Tuple[bool, np.ndarray]:
     """Run C++ batched parallel IS-Rollout for W worlds x K candidates under hard deadline.
 
@@ -73,11 +78,17 @@ def run_rollout_batch(
     """
     W = int(worlds.shape[0])
     K = int(cand_matrix.shape[0])
+    if min(max_states_per_forward, max_actions_per_forward, num_threads) <= 0:
+        raise ValueError("Positive rollout limits required")
     if W == 0 or K == 0:
         return True, np.zeros((W, K), dtype=np.int64)
+    if _ddz_search_cpp.steady_clock_ns() >= deadline_ns:
+        return False, np.empty((0, K), dtype=np.int64)
 
     use_bf16 = device.type == "cuda" and torch.cuda.is_bf16_supported()
     full_history = continuation_policy.cfg.uses_gru
+    cache = HistoryCache(continuation_policy, W * K) if full_history and incremental_gru else None
+    turn = 0
 
     engine = _ddz_search_cpp.BatchedRollout(num_threads)
     engine.init(
@@ -89,10 +100,18 @@ def run_rollout_batch(
         if _ddz_search_cpp.steady_clock_ns() >= deadline_ns:
             return False, np.empty((0, K), dtype=np.int64)
 
-        b = engine.gather(full_history, 16)
+        # All active trajectories advance in lockstep. After each observer's
+        # first turn exactly three public events have arrived since its last one.
+        suffix = cache is not None and turn >= 3
+        b = engine.gather(full_history and not suffix, 3 if suffix else 16)
         B = int(b["cards"].shape[0])
         if B == 0:
-            break
+            raise RuntimeError("No active trajectories in an incomplete rollout")
+        if cache is not None:
+            b["slot_ids"] = b["traj_ids"]
+            b["seats"] = np.full(B, (view.seat + 1 + turn) % 3, dtype=np.int32)
+            start = view.hist_len + 1 + turn - 3 if suffix else 0
+            b["hist_start"] = np.full(B, start, dtype=np.int32)
 
         offsets_np: np.ndarray = b["offsets"]
         picks_all = np.empty(B, dtype=np.int32)
@@ -101,12 +120,10 @@ def run_rollout_batch(
         while pos < B:
             if _ddz_search_cpp.steady_clock_ns() >= deadline_ns:
                 return False, np.empty((0, K), dtype=np.int64)
-            end = pos + 1
             a0 = int(offsets_np[pos])
-            while end < B and (end - pos) < max_states_per_forward:
-                if int(offsets_np[end + 1]) - a0 > max_actions_per_forward:
-                    break
-                end += 1
+            end = min(pos + max_states_per_forward, B)
+            if int(offsets_np[end]) - a0 > max_actions_per_forward:
+                end = max(pos + 1, int(offsets_np.searchsorted(a0 + max_actions_per_forward, side="right")) - 1)
             a1 = int(offsets_np[end])
 
             cards_t = torch.from_numpy(b["cards"][pos:end]).to(device, non_blocking=True)
@@ -120,14 +137,23 @@ def run_rollout_batch(
 
             obs = ActorBatch(cards=cards_t, public=pub_t, hist=hist_t, mask=mask_t)
             csr = CSR(rec=rec_t, offsets=off_t)
+            owner = segment_owner(off_t, total_actions=a1 - a0)
             with torch.amp.autocast("cuda", dtype=torch.bfloat16, enabled=use_bf16):
-                logits, _ = continuation_policy(obs, csr)
+                vec = cache.update(obs, b, slice(pos, end)) if cache is not None else None
+                logits = continuation_policy.act_logits(obs, csr, owner=owner, hist_vec=vec)
 
             picks_all[pos:end] = _deterministic_gumbel_sample(
-                logits, off_t, b["step_seeds"][pos:end], temperature=temperature
+                logits, off_t, b["step_seeds"][pos:end], temperature=temperature, owner=owner
             )
             pos = end
 
+        # NaN rows can produce an out-of-segment argmax. Never submit an
+        # invalid pick to a native worker or accept part of such a batch.
+        if (picks_all < 0).any() or (picks_all >= np.diff(offsets_np)).any():
+            return False, np.empty((0, K), dtype=np.int64)
         engine.step(b["traj_ids"], picks_all)
+        turn += 1
 
+    if _ddz_search_cpp.steady_clock_ns() >= deadline_ns:
+        return False, np.empty((0, K), dtype=np.int64)
     return True, engine.root_scores().copy()

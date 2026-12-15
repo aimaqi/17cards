@@ -6,7 +6,7 @@ import pytest
 from ddz import _ddz_cpp
 from ddz.bots import HeuristicBot, RandomBot
 from ddz.env.env import Env
-from ddz.env.rules import parse_cards_text, score_to_bin, value_support
+from ddz.env.rules import load_rule_spec, parse_cards_text, score_to_bin, value_support
 from ddz.env.types import Action, ActionKind, Deal, DoubleState, Phase
 
 
@@ -123,60 +123,68 @@ def test_worked_scoring_example_spec_1_2():
     assert res.reward.tolist() == [-96, 64, 32]
 
 
-def test_exhaustive_auction_fsm_branches():
-    # Enumerate ALL call/rob decision trees starting from first_caller = 0
-    # Verify exact landlord, robs, rob_eligible_mask, temp_landlord visibility, and bid_log
-    results = {}
+def _classic_deal(first: int) -> Deal:
+    return Deal(
+        hands=tuple(tuple(_make_hand(h)) for h in (
+            "333444553456789TJ", "5666777888999TTTJ", "JJQQQKKKAAA2222XD",
+        )),
+        bottom=tuple(_make_hand("QKA")),
+        first_caller=first,
+    )
 
-    def dfs(env: Env, path: tuple[str, ...]):
-        if env.phase == Phase.DOUBLE:
-            # Outside ROB, temp_landlord must be NONE (col 11+3 == 1)
-            v0 = env.observe(0)
-            assert v0.public[11 + 3] == 1
-            assert v0.public[32:35].sum() == 0
-            results[path] = (env.landlord, env.robs)
-            return
-        pend = env.pending()
-        assert len(pend) == 1
-        s = pend[0]
-        for act in env.legal(s):
-            # Clone by replaying from seed with fixed deal
-            env2 = Env()
-            env2.reset(777, "classic_rob_v1")
-            # Replay path on env2
-            for p_act_name in path:
-                ps = env2.pending()[0]
-                pa = next(a for a in env2.legal(ps) if a.kind.name == p_act_name)
-                env2.step({ps: pa})
-            res = env2.step({s: act})
-            if res.redealt:
-                assert path + (act.kind.name,) == ("NO_CALL", "NO_CALL", "NO_CALL")
-                assert env2.redeal_count == 1
-                assert env2.observe(0).hist_len == 0
-                results[path + (act.kind.name,)] = ("REDEAL", 0)
-            else:
-                dfs(env2, path + (act.kind.name,))
 
-    base = Env()
-    base.reset(777, "classic_rob_v1")
-    fc = int(np.argmax(base.observe(0).public[4:7]))
-    dfs(base, ())
+@pytest.mark.parametrize("first", range(3))
+@pytest.mark.parametrize("seats,actions,winner,multiplier", [
+    # A, B, C are in call order. A previous NO_CALL removes a seat from the rob order.
+    ("ABC",  "CALL NO_ROB NO_ROB",      "A", 1),
+    ("ABCA", "CALL ROB NO_ROB NO_ROB",  "B", 2),
+    ("ABCA", "CALL ROB NO_ROB ROB",     "A", 4),
+    ("ABCA", "CALL NO_ROB ROB NO_ROB",  "C", 2),
+    ("ABCA", "CALL NO_ROB ROB ROB",     "A", 4),
+    ("ABCA", "CALL ROB ROB NO_ROB",     "C", 4),
+    ("ABCA", "CALL ROB ROB ROB",        "A", 8),
+    ("ABC",  "NO_CALL CALL NO_ROB",     "B", 1),
+    ("ABCB", "NO_CALL CALL ROB NO_ROB", "C", 2),
+    ("ABCB", "NO_CALL CALL ROB ROB",    "B", 4),
+    ("ABC",  "NO_CALL NO_CALL CALL",    "C", 1),
+    ("ABC",  "NO_CALL NO_CALL NO_CALL", None, 0),
+])
+def test_exhaustive_auction_fsm_branches(first, seats, actions, winner, multiplier):
+    from ddz.env.public_tracker import PublicTableTracker
 
-    # Verify exact SPEC Section 1.1.2 worked examples (shifted by fc):
-    # A CALL, B ROB, C ROB, A NO_ROB -> C landlord, robs=2 (mult 4)
-    assert results[("CALL", "ROB", "ROB", "NO_ROB")] == ((fc + 2) % 3, 2)
-    # A CALL, B ROB, C ROB, A ROB -> A landlord, robs=3 (mult 8)
-    assert results[("CALL", "ROB", "ROB", "ROB")] == (fc, 3)
-    # A CALL, B NO_ROB, C NO_ROB -> A landlord, robs=0 (no rerob asked!)
-    assert results[("CALL", "NO_ROB", "NO_ROB")] == (fc, 0)
-    # A NO_CALL, B CALL, C ROB, B ROB -> B landlord, robs=2
-    assert results[("NO_CALL", "CALL", "ROB", "ROB")] == ((fc + 1) % 3, 2)
-    # A NO_CALL, B CALL, C NO_ROB -> B landlord, robs=0 (A skipped!)
-    assert results[("NO_CALL", "CALL", "NO_ROB")] == ((fc + 1) % 3, 0)
-    # A NO_CALL, B NO_CALL, C CALL -> C landlord immediately, robs=0
-    assert results[("NO_CALL", "NO_CALL", "CALL")] == ((fc + 2) % 3, 0)
-    # 3x NO_CALL -> REDEAL
-    assert results[("NO_CALL", "NO_CALL", "NO_CALL")] == ("REDEAL", 0)
+    env = Env()
+    env.reset(777, "classic_rob_v1", deal=_classic_deal(first))
+    tracker = PublicTableTracker()
+    tracker.start_classic_deal(env.hand_of(0), first_caller=first)
+    seat = {name: (first + i) % 3 for i, name in enumerate("ABC")}
+    eligible = {0, 1, 2}
+    for name, action in zip(seats, actions.split(), strict=True):
+        s = seat[name]
+        assert env.pending() == (s,) and tracker.current_seat == s
+        public = env.observe(0).public
+        assert np.array_equal(public, tracker.build_policy_view().public)
+        if action in ("ROB", "NO_ROB"):
+            assert env.phase == tracker.phase == Phase.ROB
+            assert set(np.flatnonzero(public[32:35])) == eligible
+            eligible.remove(s)
+        elif action == "NO_CALL":
+            eligible.remove(s)
+        result = env.step({s: Action.simple(ActionKind[action])})
+        status = tracker.apply_auction(s, action in ("CALL", "ROB"))
+        assert env.robs == tracker.robs
+
+    if winner is None:
+        assert result.redealt and status == "redeal"
+        assert env.redeal_count == 1 and env.observe(0).hist_len == 0
+        return
+
+    assert status == "need_bottom" and env.phase == tracker.phase == Phase.DOUBLE
+    assert env.landlord == tracker.landlord == seat[winner]
+    assert 1 << env.robs == multiplier
+    tracker.reveal_bottom(env.public_bottom)
+    public = env.observe(0).public
+    assert np.array_equal(public, tracker.build_policy_view().public)
+    assert public[14] == 1 and not public[32:35].any()
 
 
 def test_64_redeals_liveness_fault():
@@ -251,15 +259,15 @@ def test_move_generation_edge_cases():
     assert len(straights) == 1
     assert straights[0].main == 11 and straights[0].run == 5
 
-    # 2. Airplane single allows SJ + BJ as two distinct single wings, forbids duplicate rank & backbone rank
+    # 2. The pair of fives can be used as two single wings, as can both jokers.
     hand_ap = _make_hand("3 3 3 4 4 4 5 5 SJ BJ")
     raw_ap = _ddz_cpp.generate_legal_play_moves(hand_ap, bytes(19), True, "classic_rob_v1")
     acts_ap = [Action.from_bytes(raw_ap[i].tobytes()) for i in range(raw_ap.shape[0])]
     aps = [a for a in acts_ap if a.kind == ActionKind.AIRPLANE_SINGLE]
-    # Allowed distinct wing pairs from {5, SJ, BJ}: {5,SJ}, {5,BJ}, {SJ,BJ} -> 3 total! (NOT {5,5}!)
-    assert len(aps) == 3
-    assert any(a.counts[13] == 1 and a.counts[14] == 1 for a in aps)
-    assert not any(a.counts[2] == 2 for a in aps)
+    assert len(aps) == 4
+    assert {(a.counts[2], a.counts[13], a.counts[14]) for a in aps} == {
+        (2, 0, 0), (1, 1, 0), (1, 0, 1), (0, 1, 1)
+    }
 
     # 3. Four+2 singles allows same rank (55) AND SJ+BJ; Four+2 pairs requires distinct pair ranks
     hand_f = _make_hand("7 7 7 7 5 5 6 6 SJ BJ")
@@ -270,6 +278,72 @@ def test_move_generation_edge_cases():
     assert any(a.counts[2] == 2 for a in f2s)              # 7777 + 55 allowed
     assert any(a.counts[13] == 1 and a.counts[14] == 1 for a in f2s)  # 7777 + SJ BJ allowed
     assert len(f2p) == 1 and f2p[0].counts[2] == 2 and f2p[0].counts[3] == 2
+
+
+@pytest.mark.parametrize("rule_id", ["classic_rob_v1", "dz_fixed_v1"])
+def test_airplane_single_repeated_wings(rule_id: str):
+    def whole_hand(cards: str, table: Action | None = None) -> list[Action]:
+        hand = _make_hand(cards)
+        moves = _ddz_cpp.generate_legal_play_moves(
+            hand, table.raw if table else bytes(19), table is None, rule_id
+        )
+        actions = (Action.from_array(row) for row in moves)
+        return [a for a in actions if a.counts == tuple(hand)]
+
+    (lead,) = whole_hand("33344455")
+    assert load_rule_spec(rule_id).allow_dup_airplane_single_wings
+    assert (lead.kind, lead.main, lead.run, lead.n) == (ActionKind.AIRPLANE_SINGLE, 1, 2, 8)
+    (higher,) = whole_hand("66677788", lead)
+    assert _ddz_cpp.action_beats(higher.raw, lead.raw)
+    assert not whole_hand("333444AA", higher)  # Higher wings cannot beat a higher backbone.
+    assert not whole_hand("66677788899J", lead)  # Longer backbone.
+    assert not whole_hand("6667778899", lead)  # Pair wings are a different kind.
+    assert not whole_hand("33334445")  # Fourth 3 cannot be its own wing.
+    assert not whole_hand("3334445555")  # Four fives cannot supply two distinct pairs.
+    (longer,) = whole_hand("333444555667")
+    assert (longer.kind, longer.run) == (ActionKind.AIRPLANE_SINGLE, 3)
+
+
+@pytest.mark.parametrize("first,rob_choices,multiplier", [
+    (0, (False, False), 1),
+    (2, (True, False, False), 2),
+    (0, (True, False, True), 4),
+    (0, (True, True, True), 8),
+])
+def test_classic_airplane_repeated_wings_finish(first, rob_choices, multiplier):
+    # The landlord leads a 12-card straight, leaving 33344455 to go out.
+    env = Env()
+    env.reset(123, "classic_rob_v1", deal=_classic_deal(first))
+    env.step({first: Action.simple(ActionKind.CALL)})
+    for rob in rob_choices:
+        env.step({env.pending()[0]: Action.simple(ActionKind.ROB if rob else ActionKind.NO_ROB)})
+    assert env.landlord == 0
+    env.step({s: Action.simple(ActionKind.NO_DOUBLE) for s in range(3)})
+    env.step({0: next(a for a in env.legal(0) if a.kind == ActionKind.STRAIGHT and a.run == 12)})
+    for s in (1, 2):
+        env.step({s: Action.simple(ActionKind.PASS)})
+    remaining = tuple(_make_hand("33344455"))
+    (finish,) = [a for a in env.legal(0) if a.counts == remaining]
+    assert finish.kind == ActionKind.AIRPLANE_SINGLE
+    result = env.step({0: finish})
+    assert result.done and result.spring and env.bombs == 0
+    assert result.reward.tolist() == [4 * multiplier, -2 * multiplier, -2 * multiplier]
+
+
+def test_advisor_accepts_airplane_repeated_wings_and_can_follow():
+    from ddz.env.public_tracker import PublicTableTracker
+
+    tracker = PublicTableTracker()
+    tracker.start_classic_deal(_make_hand("666777889TJQKA2XD"), first_caller=2)
+    tracker.apply_auction(2, True)
+    tracker.apply_auction(0, False)
+    tracker.apply_auction(1, False)
+    tracker.reveal_bottom(_make_hand("345"))
+    tracker.apply_doubles((False, False, False))
+    (lead,) = tracker.match_opponent_play(2, _make_hand("33344455"))
+    tracker.apply_play(2, lead)
+    reply = tuple(_make_hand("66677788"))
+    assert any(a.counts == reply for a in tracker.legal_for_me())
 
 
 def test_advisor_compact_dx_input_and_formatting():

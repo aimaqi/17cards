@@ -10,11 +10,9 @@ void AuctionState::init(int8_t first_caller_seat) noexcept {
     robs = 0;
     call_asked = 0;
     declined_call = {false, false, false};
-    rob_queue = {SEAT_NONE, SEAT_NONE};
+    rob_queue = {SEAT_NONE, SEAT_NONE, SEAT_NONE};
     rob_queue_len = 0;
     rob_queue_pos = 0;
-    in_rerob = false;
-    anyone_robbed = false;
     bid_log = {};
     bid_log_len = 0;
 }
@@ -22,21 +20,8 @@ void AuctionState::init(int8_t first_caller_seat) noexcept {
 uint8_t AuctionState::rob_eligible_mask(Phase phase) const noexcept {
     if (phase != PHASE_ROB) return 0;
     uint8_t mask = 0;
-    if (in_rerob) {
-        if (caller >= 0 && caller < 3) {
-            mask |= static_cast<uint8_t>(1u << caller);
-        }
-        return mask;
-    }
     for (uint8_t i = rob_queue_pos; i < rob_queue_len; ++i) {
-        int8_t s = rob_queue[i];
-        if (s >= 0 && s < 3) {
-            mask |= static_cast<uint8_t>(1u << s);
-        }
-    }
-    // Caller retains conditional re-rob eligibility while ROB phase is active
-    if (caller >= 0 && caller < 3 && (anyone_robbed || rob_queue_pos < rob_queue_len)) {
-        mask |= static_cast<uint8_t>(1u << caller);
+        mask |= static_cast<uint8_t>(1u << rob_queue[i]);
     }
     return mask;
 }
@@ -70,29 +55,18 @@ AuctionOutcome apply_auction_action(
             return AuctionOutcome::CONTINUE_CALL;
         }
 
-        // CALL: seat becomes first caller & temporary landlord
+        // One turn per eligible seat in play order, with the caller last.
         st.caller = seat;
         st.temp_landlord = seat;
         st.rob_queue_len = 0;
         st.rob_queue_pos = 0;
-        for (int step = 1; step <= 2; ++step) {
+        for (int step = 1; step <= 3; ++step) {
             int8_t nxt = static_cast<int8_t>((seat + step) % 3);
             if (!st.declined_call[nxt]) {
                 st.rob_queue[st.rob_queue_len++] = nxt;
             }
         }
-        if (st.rob_queue_len == 0) {
-            // Both other seats already declined call -> immediate landlord
-            out_final_landlord = seat;
-            st.temp_landlord = SEAT_NONE;
-            st.current_seat = SEAT_NONE;
-            return AuctionOutcome::TO_DOUBLE;
-        }
-        st.current_seat = st.rob_queue[0];
-        return AuctionOutcome::CONTINUE_ROB;
-    }
-
-    if (current_phase == PHASE_ROB) {
+    } else if (current_phase == PHASE_ROB) {
         if (act.kind != ACT_NO_ROB && act.kind != ACT_ROB) {
             throw std::invalid_argument("Expected NO_ROB or ROB during PHASE_ROB");
         }
@@ -106,40 +80,25 @@ AuctionOutcome apply_auction_action(
         if (act.kind == ACT_ROB) {
             st.temp_landlord = seat;
             st.robs += 1;
-            if (!st.in_rerob) {
-                st.anyone_robbed = true;
-            }
         }
-
-        if (st.in_rerob) {
-            // Re-rob completes auction
-            out_final_landlord = st.temp_landlord;
-            st.temp_landlord = SEAT_NONE;
-            st.current_seat = SEAT_NONE;
-            return AuctionOutcome::TO_DOUBLE;
-        }
-
-        st.rob_queue_pos += 1;
-        if (st.rob_queue_pos < st.rob_queue_len) {
-            st.current_seat = st.rob_queue[st.rob_queue_pos];
-            return AuctionOutcome::CONTINUE_ROB;
-        }
-
-        // All non-caller candidates asked
-        if (st.anyone_robbed) {
-            st.in_rerob = true;
-            st.current_seat = st.caller;
-            return AuctionOutcome::CONTINUE_ROB;
-        }
-
-        // Nobody robbed -> caller becomes landlord directly
-        out_final_landlord = st.caller;
-        st.temp_landlord = SEAT_NONE;
-        st.current_seat = SEAT_NONE;
-        return AuctionOutcome::TO_DOUBLE;
+        ++st.rob_queue_pos;
+    } else {
+        throw std::invalid_argument("apply_auction_action called outside CALL/ROB phase");
     }
 
-    throw std::invalid_argument("apply_auction_action called outside CALL/ROB phase");
+    if (st.rob_queue_pos < st.rob_queue_len) {
+        const int8_t next = st.rob_queue[st.rob_queue_pos];
+        // A caller who still holds the lead cannot rob themselves.
+        if (next != st.caller || st.robs > 0) {
+            st.current_seat = next;
+            return AuctionOutcome::CONTINUE_ROB;
+        }
+    }
+
+    out_final_landlord = st.temp_landlord;
+    st.temp_landlord = SEAT_NONE;
+    st.current_seat = SEAT_NONE;
+    return AuctionOutcome::TO_DOUBLE;
 }
 
 }  // namespace ddz

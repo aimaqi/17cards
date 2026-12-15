@@ -6,10 +6,11 @@ from typing import Tuple
 import numpy as np
 import torch
 
-from ddz.bots import BaseBot, HeuristicBot
+from ddz.bots import BaseBot
 from ddz.env.env import Env
 from ddz.nn.export import PolicyOnly
 from ddz.obs.encoder import Encoder
+from ddz.train.faults import LivenessFault
 
 
 @dataclass
@@ -57,17 +58,25 @@ def _play_one_match(
     seat_bots: Tuple[BaseBot, BaseBot, BaseBot],
 ) -> Tuple[Tuple[int, int, int], int]:
     env.reset(seed, rule_id)
+    picks = []
     while True:
         pend = env.pending()
         if not pend:
-            break
-        choices = {s: seat_bots[s].act(env.observe(s), env.legal(s)) for s in pend}
+            raise RuntimeError("Evaluation match ended without terminal reward")
+        choices = {}
+        for s in pend:
+            legal = env.legal(s)
+            choices[s] = seat_bots[s].act(env.observe(s), legal)
+            picks.append(legal.index(choices[s]))
         res = env.step(choices)
         if res.liveness_fault:
-            return (0, 0, 0), -1
+            raise LivenessFault([dict(
+                seed=seed, rule_id=rule_id, picks=picks, liveness_fault=True,
+                reward=res.reward.tolist(), landlord=env.landlord, redeals=env.redeal_count,
+                seat_policy=[type(b).__name__ for b in seat_bots],
+            )])
         if res.done:
             return tuple(int(x) for x in res.reward.tolist()), env.landlord
-    return (0, 0, 0), env.landlord
 
 
 def evaluate_paired_vs_bot(

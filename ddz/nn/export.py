@@ -47,10 +47,11 @@ class PolicyOnly(nn.Module):
         obj.eval()
         return obj
 
-    def encode(self, obs: ActorBatch) -> torch.Tensor:
+    def encode(self, obs: ActorBatch, hist_vec: torch.Tensor | None = None) -> torch.Tensor:
         dtype = self.trunk.in_proj.weight.dtype
-        h_feat = expand_hist(obs.hist, obs.mask, dtype=dtype)
-        hist_vec = self.history(h_feat, obs.mask)
+        if hist_vec is None:
+            h_feat = expand_hist(obs.hist, obs.mask, dtype=dtype)
+            hist_vec = self.history(h_feat, obs.mask)
         c_feat = expand_cards(obs.cards, dtype=dtype)
         p_feat = expand_public(obs.public, dtype=dtype)
         return self.trunk(torch.cat([c_feat, p_feat, hist_vec], dim=-1))
@@ -85,9 +86,11 @@ class PolicyOnly(nn.Module):
         obs: ActorBatch,
         legal: CSR,
         owner: torch.Tensor | None = None,
+        *,
+        hist_vec: torch.Tensor | None = None,
     ) -> torch.Tensor:
         """Fast self-play path skipping belief_head when only action logits are needed."""
-        h = self.encode(obs)
+        h = self.encode(obs, hist_vec)
         return self._logits_from_h(h, obs.cards, legal, owner=owner)
 
     def forward(

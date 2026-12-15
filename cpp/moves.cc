@@ -6,6 +6,33 @@ namespace ddz {
 
 namespace {
 
+int highest_triple(const Hand& counts) noexcept {
+    for (int r = RANK_2; r >= 0; --r) {
+        if (counts[r] == 3) return r;
+    }
+    return -1;
+}
+
+// kwai/DouZero 718a5c9 detects the previous move from its card multiset.
+// The generator accepts repeated single wings, but the detector and selector
+// treat an attached triple differently from an explicit classic declaration.
+void fixed_plane_target(const Hand& counts, int& kind, int& run, int& min_main) {
+    const int high = highest_triple(counts);
+    const int triples = static_cast<int>(std::count(counts.begin(), counts.end(), 3));
+    min_main = high + 1;
+    if (run == 3 && triples == 4) {
+        if (high <= MAX_CHAIN_RANK && high >= 3 && counts[high-1] == 3 &&
+            counts[high-2] == 3 && counts[high-3] == 3) {
+            kind = ACT_TRIPLE_CHAIN;
+            run = 4;
+        }
+    } else if (triples != run || std::find(counts.begin(), counts.end(), 4) != counts.end()) {
+        // The reference detector returns TYPE_15_WRONG for these generated
+        // multisets. Only pass, bombs and rocket are then offered.
+        kind = ACT_KIND_COUNT;
+    }
+}
+
 // Recursively enumerate k distinct ranks from `avail` starting at `pos`
 void emit_distinct_wings(
     const std::vector<int>& avail,
@@ -121,9 +148,14 @@ std::vector<ActionRec> generate_legal_play_moves(
     }
 
     const bool want_all = table_empty;
-    const uint8_t target_kind = table_empty ? static_cast<uint8_t>(ACT_PASS) : table_action.kind;
-    const int min_main = table_empty ? 0 : (static_cast<int>(table_action.main) + 1);
-    const int target_run = table_empty ? 0 : static_cast<int>(table_action.run);
+    int target_kind = table_empty ? static_cast<int>(ACT_PASS) : table_action.kind;
+    int min_main = table_empty ? 0 : (static_cast<int>(table_action.main) + 1);
+    int target_run = table_empty ? 0 : static_cast<int>(table_action.run);
+    const bool fixed_plane = cfg.rule_id == RULE_DZ_FIXED_V1 &&
+                             target_kind == ACT_AIRPLANE_SINGLE && target_run >= 3;
+    if (fixed_plane) {
+        fixed_plane_target(table_action.counts, target_kind, target_run, min_main);
+    }
 
     // 1. SINGLE
     if (want_all || target_kind == ACT_SINGLE) {
@@ -278,14 +310,15 @@ std::vector<ActionRec> generate_legal_play_moves(
         }
     }
 
-    // 9. AIRPLANE_SINGLE (len >= 2, ranks 0..11, + L distinct single kickers outside backbone)
+    // 9. AIRPLANE_SINGLE (len >= 2, ranks 0..11, + L cards outside the backbone)
     if ((want_all || target_kind == ACT_AIRPLANE_SINGLE) && total_cards >= 8) {
+        const auto first_plane = out.size();
         int L_min = want_all ? 2 : target_run;
         int L_max = want_all ? std::min(12, total_cards / 4) : target_run;
         std::vector<int> avail;
         avail.reserve(NUM_RANKS);
         for (int L = L_min; L <= L_max; ++L) {
-            int s_min = std::max(0, min_main - L + 1);
+            int s_min = fixed_plane ? 0 : std::max(0, min_main - L + 1);
             int s_max = MAX_CHAIN_RANK - L + 1;
             for (int s = s_min; s <= s_max; ++s) {
                 bool ok = true;
@@ -312,6 +345,11 @@ std::vector<ActionRec> generate_legal_play_moves(
                     emit_multiset_wings(hand, avail, 0, L, cur, out);
                 }
             }
+        }
+        if (fixed_plane) {
+            out.erase(std::remove_if(out.begin() + first_plane, out.end(), [min_main](const ActionRec& a) {
+                return highest_triple(a.counts) < min_main;
+            }), out.end());
         }
     }
 

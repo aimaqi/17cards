@@ -117,6 +117,24 @@ class GruFullHistory(nn.Module):
             )
         return new_state, self.summarize(new_state)
 
+    def advance(
+        self, state: IncrementalGruState, hist_feat: torch.Tensor, mask: torch.Tensor,
+    ) -> IncrementalGruState:
+        """Consume a left-aligned variable-length suffix per observer in one GRU call."""
+        if hist_feat.shape[1] == 0:
+            return state
+        valid = mask.to(hist_feat.dtype).unsqueeze(-1)
+        x = F.silu(self.event_proj(hist_feat)) * valid
+        seq, _ = self.gru(x, state.h.unsqueeze(0).contiguous())
+        lengths = mask.sum(dim=1)
+        rows = torch.arange(len(lengths), device=lengths.device)
+        last = seq[rows, (lengths - 1).clamp_min(0)]
+        return IncrementalGruState(
+            torch.where(lengths[:, None] > 0, last, state.h),
+            state.h_sum + (seq * valid).sum(1),
+            state.count + lengths,
+        )
+
     def forward(self, hist_feat: torch.Tensor, mask: torch.Tensor) -> torch.Tensor:
         """Replay full padded prefix: hist_feat [B, H, 57], mask bool [B, H] -> [B, 2*C].
 
