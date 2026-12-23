@@ -53,11 +53,18 @@ def choose(rows, count):
 
 def independent_check(view, legal, moves, actor, profile, seed):
     """Only the two final recommendations are scored on fresh common random draws."""
+    return float(paired_gaps(view, legal, moves, actor, profile, seed).mean())
+
+
+def paired_gaps(view, legal, moves, actor, profile, seed, batches=2):
+    """Compare a proposed move to the baseline on independent common worlds."""
+    if len(moves) != 2 or batches < 1:
+        raise ValueError('Expected two actions and at least one batch')
     _, beta = actor._root_forward(view, legal)
     rng = np.random.default_rng([93, seed])
     candidates = np.stack([a.to_numpy() for a in moves])
     gaps = []
-    for _ in range(2):
+    for _ in range(batches):
         sample = sample_worlds(view, beta, 256, profile.tau_b, int(rng.integers(1, 2**62)))
         if not sample.feasible or len(sample.worlds) != 256:
             raise RuntimeError('Incomplete independent samples')
@@ -68,7 +75,7 @@ def independent_check(view, legal, moves, actor, profile, seed):
         if not ok or scores.shape != (256, 2):
             raise RuntimeError('Incomplete independent simulation')
         gaps.extend(scores[:, 1] - scores[:, 0])
-    return float(np.mean(gaps))
+    return np.asarray(gaps, dtype=np.float64)
 
 
 def evaluate(case, workers, pure, reverse):

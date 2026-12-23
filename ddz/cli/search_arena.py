@@ -39,6 +39,12 @@ def play(seed, focal, pure, search, stream):
                 decisions.append(dict(ms=ms, mode=d.mode, worlds=d.worlds_completed,
                                       switched=d.switched_from_prior, discarded=d.discarded_batches,
                                       remaining=int(view.public[23:26].sum()), legal=len(legal)))
+                if d.payoff_report is not None:
+                    decisions[-1]['payoff'] = dict(proposal=d.payoff_report.proposal,
+                                                    credit=d.payoff_report.credit)
+                    if d.payoff_report.weights:
+                        decisions[-1]['payoff'].update(weights=d.payoff_report.weights,
+                                                      prefer_pass=d.payoff_report.prefer_pass)
             else:
                 move = pure.analyze(view, legal).action
             idx = legal.index(move)

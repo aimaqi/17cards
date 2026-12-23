@@ -22,6 +22,7 @@ def select_root_candidates(
     logits: np.ndarray,
     my_hand_size: int,
     width: int,
+    preferred: Sequence[int] = (),
 ) -> SelectedCandidates:
     """SPEC Section 5.3 mandatory root candidate recall.
 
@@ -30,7 +31,7 @@ def select_root_candidates(
       2. ALL 1-shot hand-emptying plays (a.n == my_hand_size)
       3. Legal PASS (if present)
       4. Highest-prior legal bare BOMB and legal ROCKET (if present)
-      5. Remaining top-prior legal moves up to `max(width, len(mandatory))`.
+      5. Optional tactical indices, then remaining top-prior legal moves up to `max(width, len(mandatory))`.
     """
     n_leg = len(legal)
     if n_leg == 0:
@@ -80,6 +81,10 @@ def select_root_candidates(
 
     # 5. Fill remaining slots up to width (never truncate mandatory items)
     target_k = min(n_leg, max(int(width), len(selected_idx)))
+    for i in preferred:
+        if len(selected_idx) >= target_k:
+            break
+        _add(i)
     for i in order:
         if len(selected_idx) >= target_k:
             break

@@ -116,6 +116,9 @@ public:
 
     void reset_generation(const std::vector<EpisodeSpec>& plan,
                           bool incremental = false, bool defer_forced = false);
+    // Rebuild arbitrary branch points without encoding observations for forced prefixes.
+    void reset_prefixes(const std::vector<EpisodeSpec>& plan,
+                        const std::vector<std::vector<int32_t>>& prefixes);
     bool is_done() const noexcept;
     int active_count() const noexcept;
     int completed_count() const noexcept;

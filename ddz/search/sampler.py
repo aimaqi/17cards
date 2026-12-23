@@ -102,9 +102,11 @@ def summarize_belief(
     num_worlds: int = 128,
     tau_b: float = 1.0,
     seed: int = 2026,
+    posterior=None,
 ) -> BeliefSummary:
     """Summarize joint constrained belief distribution for Advisor card-counting HUD."""
-    samp = sample_worlds(view, beta_15x3, num_worlds=num_worlds, tau_b=tau_b, seed=seed)
+    samp = (posterior.sample(num_worlds, seed) if posterior is not None else
+            sample_worlds(view, beta_15x3, num_worlds=num_worlds, tau_b=tau_b, seed=seed))
     if not samp.feasible or samp.worlds.shape[0] == 0:
         z = np.zeros(15, dtype=np.float32)
         return BeliefSummary(False, samp.used_uniform_fallback, z, z, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0)

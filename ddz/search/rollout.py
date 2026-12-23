@@ -6,10 +6,11 @@ import numpy as np
 import torch
 
 from ddz import _ddz_search_cpp
-from ddz.env.types import ActorBatch, CSR, PolicyView
+from ddz.env.types import ActionKind, ActorBatch, CSR, PolicyView
 from ddz.nn.export import PolicyOnly
 from ddz.nn.history_cache import HistoryCache
 from ddz.obs.csr import segment_owner
+from ddz.search.styles import response_logits
 
 
 def _deterministic_gumbel_sample(
@@ -71,6 +72,11 @@ def run_rollout_batch(
     max_states_per_forward: int = 1024,
     max_actions_per_forward: int = 32768,
     incremental_gru: bool = True,
+    kept_lead: np.ndarray | None = None,
+    farmer_temperature: float | None = None,
+    farmer_styles: np.ndarray | None = None,
+    early_loss: np.ndarray | None = None,
+    counter_bomb: np.ndarray | None = None,
 ) -> Tuple[bool, np.ndarray]:
     """Run C++ batched parallel IS-Rollout for W worlds x K candidates under hard deadline.
 
@@ -78,6 +84,22 @@ def run_rollout_batch(
     """
     W = int(worlds.shape[0])
     K = int(cand_matrix.shape[0])
+    if farmer_styles is not None:
+        if (not view.public[15] or farmer_styles.shape != (W, 2)
+                or not np.isfinite(farmer_styles).all() or (np.abs(farmer_styles) > 1).any()):
+            raise ValueError("Expected two farmer styles per landlord world")
+    for events in (early_loss, counter_bomb):
+        if events is None:
+            continue
+        if (not view.public[15] or events.shape != (W, K) or events.dtype != np.bool_
+                or not events.flags.c_contiguous):
+            raise ValueError("Expected a landlord root and a contiguous boolean [W,K] buffer")
+        events.fill(False)
+    if kept_lead is not None:
+        if (not view.public[15] or not view.public[22] or kept_lead.shape != (W, K)
+                or kept_lead.dtype != np.bool_ or not kept_lead.flags.c_contiguous):
+            raise ValueError("Expected a landlord lead and a contiguous boolean [W,K] buffer")
+        kept_lead.fill(True)
     if min(max_states_per_forward, max_actions_per_forward, num_threads) <= 0:
         raise ValueError("Positive rollout limits required")
     if W == 0 or K == 0:
@@ -116,6 +138,9 @@ def run_rollout_batch(
         offsets_np: np.ndarray = b["offsets"]
         picks_all = np.empty(B, dtype=np.int32)
 
+        # On landlord roots the first two plies of each cycle are the farmers.
+        temp = (farmer_temperature if farmer_temperature is not None and view.public[15]
+                and turn % 3 != 2 else temperature)
         pos = 0
         while pos < B:
             if _ddz_search_cpp.steady_clock_ns() >= deadline_ns:
@@ -142,8 +167,13 @@ def run_rollout_batch(
                 vec = cache.update(obs, b, slice(pos, end)) if cache is not None else None
                 logits = continuation_policy.act_logits(obs, csr, owner=owner, hist_vec=vec)
 
+            if farmer_styles is not None and turn % 3 != 2:
+                # Keep each seat's style fixed across all candidates and plies.
+                worlds_idx = b["traj_ids"][pos:end] // K
+                styles = torch.as_tensor(farmer_styles[worlds_idx, turn % 3], device=device)
+                logits = response_logits(logits, pub_t, rec_t, owner, styles)
             picks_all[pos:end] = _deterministic_gumbel_sample(
-                logits, off_t, b["step_seeds"][pos:end], temperature=temperature, owner=owner
+                logits, off_t, b["step_seeds"][pos:end], temperature=temp, owner=owner
             )
             pos = end
 
@@ -151,6 +181,20 @@ def run_rollout_batch(
         # invalid pick to a native worker or accept part of such a batch.
         if (picks_all < 0).any() or (picks_all >= np.diff(offsets_np)).any():
             return False, np.empty((0, K), dtype=np.int64)
+        if early_loss is not None and turn < 2:
+            n = b["legal_rec"][offsets_np[:-1] + picks_all, 18]
+            early_loss.reshape(-1)[b["traj_ids"][n == b["public"][:, 23]]] = True
+        if counter_bomb is not None and turn < 2:
+            # Relative seat of the landlord is 2 then 1. Only count a bomb
+            # directly over our play, never a farmer leading or covering a partner.
+            facing = b["public"][:, 21-turn].astype(bool)
+            kind = b["legal_rec"][offsets_np[:-1] + picks_all, 15]
+            bomb = (kind == ActionKind.BOMB) | (kind == ActionKind.ROCKET)
+            counter_bomb.reshape(-1)[b["traj_ids"][facing & bomb]] = True
+        if kept_lead is not None and turn < 2:
+            # C++ trajectory id = world*K + candidate, including skipped terminals.
+            played = b["legal_rec"][offsets_np[:-1] + picks_all, 18] != 0
+            kept_lead.reshape(-1)[b["traj_ids"][played]] = False
         engine.step(b["traj_ids"], picks_all)
         turn += 1
 

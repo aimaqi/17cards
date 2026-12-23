@@ -2,27 +2,13 @@
 chcp 65001 >nul
 setlocal
 cd /d "%~dp0"
-title DDZ 网战实时 AI 指挥军师 (standard3)
-
-set "CKPT_ARG=runs/classic_large_v1/policy_latest.pt"
-if not exist "runs\classic_large_v1\policy_latest.pt" (
-    if exist "runs\classic_large_v1\champion.pt" (
-        set "CKPT_ARG=runs/classic_large_v1/champion.pt"
-    )
-)
-
-echo [DDZ] 正在启动网战 AI 指挥军师 (模型: %CKPT_ARG%)...
-echo [DDZ] 快捷提示: 0/T/10=10, X=小王, D=大王, 回车=采纳AI建议/对方不出, r=热加载最新模型, undo=撤回
+title DDZ 欢乐斗地主 AI 军师
+echo [DDZ] 正在加载已验收的模型...
+echo [DDZ] 0/T/10=10，X=小王，D=大王，undo=撤回，r=重新加载，exit=退出
 echo.
-
-wsl -d Ubuntu -- /root/.venvs/ddz/bin/python -m ddz.cli.advisor ^
-    --checkpoint %CKPT_ARG% ^
-    --rule classic_rob_v1 ^
-    --arch large_v1 ^
-    --search-profile standard3 ^
-    %*
-
+wsl.exe -d Ubuntu -u root --cd "%CD%" -- bash tools/best.sh %*
+set "DDZ_RESULT=%ERRORLEVEL%"
 echo.
-echo [DDZ] 军师已退出 (ExitCode=%ERRORLEVEL%)。
-pause
-endlocal
+if not "%DDZ_RESULT%"=="0" echo [DDZ] 启动或运行失败，错误码 %DDZ_RESULT%。请保留上方的报错信息。
+if /i not "%~1"=="--check-model" if not defined DDZ_NO_PAUSE pause
+endlocal & exit /b %DDZ_RESULT%

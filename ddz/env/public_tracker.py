@@ -162,6 +162,8 @@ class PublicTableTracker:
         if self.phase == Phase.DONE:
             return ()
         if self.phase == Phase.DOUBLE:
+            if not self.bottom_revealed:
+                return ()
             return (Action.simple(ActionKind.NO_DOUBLE), Action.simple(ActionKind.DOUBLE))
         if self.current_seat != 0:
             return ()
@@ -180,6 +182,8 @@ class PublicTableTracker:
         if self.phase != Phase.PLAY or seat != self.current_seat or seat == 0:
             raise ValueError("当前未轮到该对手出牌")
         c = np.asarray(counts, dtype=np.uint8)
+        if c.shape != (NUM_RANKS,):
+            return []
         n = int(c.sum())
         if n == 0:
             if self.table_owner < 0:
@@ -190,6 +194,17 @@ class PublicTableTracker:
         unk = self.unknown_pool()
         if (c > unk).any():
             return []
+        if self.landlord != 0 and self.bottom_revealed:
+            # Even if every public copy played by the landlord came from the
+            # bottom, the remaining copies must still fit in that hand.
+            remaining = self.bottom.astype(np.int16) - self.played[self.landlord]
+            size = self.hand_sizes[self.landlord]
+            if seat == self.landlord:
+                remaining -= c
+                size -= n
+            minimum = np.maximum(remaining, 0)
+            if int(minimum.sum()) > size or (minimum > unk-c).any():
+                return []
         # Generate all legal moves using ONLY `c` as the available hand, then filter exact counts == c
         tbl_empty = self.table_owner < 0
         mat = _ddz_cpp.generate_legal_play_moves(c, self.table_action.raw, tbl_empty, self.rule_id)
@@ -271,6 +286,8 @@ class PublicTableTracker:
         """Apply all 3 simultaneously revealed double decisions (seat 0, 1, 2)."""
         if self.phase != Phase.DOUBLE or not self.bottom_revealed:
             raise ValueError("请先录入 3 张公开底牌再提交加倍结果")
+        if len(doubled) != 3:
+            raise ValueError("需要同时记录三家的加倍结果")
         self.push_undo()
         acts = [Action.simple(ActionKind.DOUBLE if d else ActionKind.NO_DOUBLE) for d in doubled]
         for s in range(3):

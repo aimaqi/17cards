@@ -14,8 +14,10 @@ from ddz.env.rules import value_support
 from ddz.env.types import ActorBatch, CSR
 from ddz.nn.export import PolicyOnly
 from ddz.nn.model import Model
+from ddz.nn.joint import JointModel
 from ddz.obs.csr import segment_entropy, segment_log_softmax
 from ddz.train.collector import TrainBatch
+from ddz.train.landlord_focus import anchor_penalty, focus_weights
 from ddz.train.curriculum import TrainingPlan, allowed_scores, teacher_targets
 
 
@@ -69,6 +71,7 @@ class TrainStats:
     high_rows: int
     high_value_rmse: float | None
     high_adv_clip_frac: float | None
+    loss_anchor: float
 
 
 def balanced_minibatches(rows: int, limit: int) -> list[int]:
@@ -80,7 +83,7 @@ def balanced_minibatches(rows: int, limit: int) -> list[int]:
     return [size + 1] * extra + [size] * (count - extra)
 
 
-def _build_adamw_param_groups(model: Model, weight_decay: float) -> list[dict]:
+def _build_adamw_param_groups(model: Model | JointModel, weight_decay: float) -> list[dict]:
     """SPEC Section 1.3: apply weight decay ONLY to 2D+ matrix weights (not biases or LayerNorm)."""
     decay_params = []
     no_decay_params = []
@@ -162,7 +165,7 @@ class Learner:
 
     def __init__(
         self,
-        model: Model,
+        model: Model | JointModel,
         cfg: LearnerConfig,
         device: torch.device | str = "cuda",
         seed: int = 2026,
@@ -193,6 +196,7 @@ class Learner:
         self._support_i64 = torch.from_numpy(value_support()).to(self.device)
         self.adv_rms: float = 1.0
         self._rng = np.random.default_rng(seed)
+        self.landlord_reference = None
         self._backbone_frozen: bool = False
         self._trainable_params = [p for p in self.model.parameters() if p.requires_grad]
 
@@ -267,12 +271,17 @@ class Learner:
         torch.Tensor,
         torch.Tensor,
         torch.Tensor,
+        torch.Tensor,
     ]:
         obs = ActorBatch(cards=cards, public=pub, hist=hist, mask=mask)
         csr = CSR(rec=rec, offsets=off)
         with torch.amp.autocast("cuda", dtype=torch.bfloat16, enabled=self.use_bf16):
             h = self.model.encode(obs)
             logits = self.model.logits(h, obs, csr, owner=owner)
+            if self.landlord_reference is not None:
+                # The shared encoder is frozen. These rows contain only landlord PLAY.
+                with torch.no_grad():
+                    ref_logits = self.landlord_reference._play(h, obs, csr, owner)
             beta = self.model.belief(h)
             v_logp, _ = self.value(h, priv, pub)
 
@@ -298,6 +307,11 @@ class Learner:
             + self.cfg.belief_loss_coef * l_b
             - self.cfg.entropy_coef * ent
         )
+        l_anchor = loss.new_zeros(())
+        if self.landlord_reference is not None:
+            ref_lp = segment_log_softmax(ref_logits.float(), off, owner=owner)
+            l_anchor = anchor_penalty(pub, owner, ref_lp, log_probs)
+            loss = loss + l_anchor
         l_teacher = loss.new_zeros(())
         if teacher_picks is not None:
             teacher_lp = log_probs[off[:-1].long() + teacher_picks]
@@ -305,7 +319,7 @@ class Learner:
             loss = loss + self.plan.teacher_coef * l_teacher
         kl = (ratio - 1.0 - log_ratio).mean().detach()
         clip_f = ((ratio - 1.0).abs() > self.cfg.clip_eps).float().mean().detach()
-        return loss, l_pi.detach(), l_v.detach(), l_b.detach(), ent.detach(), kl, clip_f, l_teacher.detach()
+        return loss, l_pi.detach(), l_v.detach(), l_b.detach(), ent.detach(), kl, clip_f, l_teacher.detach(), l_anchor.detach()
 
     @torch.inference_mode()
     def _compute_old_v_gpu(
@@ -442,6 +456,12 @@ class Learner:
             adv_clip_frac_t = torch.zeros((), device=dev, dtype=torch.float32)
             adv_all_g = norm_adv_g
 
+        if getattr(self.model, "landlord_only", False):
+            if not ((batch.public[:, 3] == 1) & (batch.public[:, 15] == 1)
+                    & (batch.offsets.diff() > 1)).all():
+                raise ValueError("P4-2 requires a landlord-only choice batch")
+            adv_all_g = adv_all_g * focus_weights(pub_g)
+
         # 3. PPO epochs with GPU-resident slicing & one safety check per logical step
         self.model.train()
         uses_gru = self.model.cfg.uses_gru
@@ -456,6 +476,7 @@ class Learner:
         tot_kl_t = zero_s.clone()
         tot_clip_t = zero_s.clone()
         tot_teacher_t = zero_s.clone()
+        tot_anchor_t = zero_s.clone()
         tot_grad_norm_t = zero_s.clone()
         grad_clipped_t = zero_s.clone()
 
@@ -485,6 +506,7 @@ class Learner:
                 mb_kl_t = zero_s.clone()
                 mb_clip_t = zero_s.clone()
                 mb_teacher_t = zero_s.clone()
+                mb_anchor_t = zero_s.clone()
 
                 # Split logical minibatch into GPU microbatches along state boundaries (pure CPU ints)
                 sub_pos = 0
@@ -515,7 +537,7 @@ class Learner:
 
                     rec_mb, off_mb, owner_mb = _slice_csr_gpu(rec_g, offsets_g, sub_idx_g, act_cnt)
 
-                    loss, l_pi, l_v, l_b, ent, kl, clip_f, l_teacher = self._fwd_loss_fn(
+                    loss, l_pi, l_v, l_b, ent, kl, clip_f, l_teacher, l_anchor = self._fwd_loss_fn(
                         cards_g[sub_idx_g],
                         pub_g[sub_idx_g],
                         hist_mb,
@@ -543,6 +565,7 @@ class Learner:
                         mb_ent_t.add_(ent, alpha=weight)
                         mb_kl_t.add_(kl, alpha=weight)
                         mb_clip_t.add_(clip_f, alpha=weight)
+                        mb_anchor_t.add_(l_anchor, alpha=weight)
                         mb_teacher_t.add_(l_teacher, alpha=weight)
 
                 # Global grad norm clip across all heads (stays on GPU)
@@ -573,6 +596,7 @@ class Learner:
                     tot_ent_t.add_(mb_ent_t, alpha=mb_B)
                     tot_kl_t.add_(mb_kl_t, alpha=mb_B)
                     tot_clip_t.add_(mb_clip_t, alpha=mb_B)
+                    tot_anchor_t.add_(mb_anchor_t, alpha=mb_B)
                     tot_teacher_t.add_(mb_teacher_t, alpha=mb_B)
                     tot_grad_norm_t.add_(grad_norm_t)
                     grad_clipped_t.add_((grad_norm_t > self.cfg.grad_clip_norm).float())
@@ -597,6 +621,7 @@ class Learner:
                 high.sum().float(),
                 (raw_adv_g.square() * high).sum(),
                 (high & (norm_adv_g.abs() > self.cfg.adv_clip)).sum().float(),
+                tot_anchor_t,
             ]
         ).cpu().tolist()
 
@@ -625,6 +650,7 @@ class Learner:
             old_v_s=old_v_s,
             update_s=update_s,
             loss_teacher=stats_vals[10] * inv,
+            loss_anchor=stats_vals[14] * inv,
             teacher_counts=labels.counts if labels else {},
             teacher_s=teacher_s,
             high_rows=int(stats_vals[11]),

@@ -27,8 +27,11 @@ RULES = {"free": "classic_rob_v1", "shared": "classic_rob_v1", "fixed": "dz_fixe
 CONTROLS = ("shared", "fixed")
 
 
-def load_policy(path: Path, device: torch.device):
+def load_policy(path: Path, device: torch.device, *, expected_sha256: str | None = None):
     data = path.read_bytes()
+    fingerprint = sha256(data).hexdigest()
+    if expected_sha256 is not None and fingerprint != expected_sha256:
+        raise ValueError(f"Policy checksum mismatch in {path}")
     raw = torch.load(BytesIO(data), map_location="cpu", weights_only=True)
     if raw.get("encoder_hash") != encoder_hash():
         raise ValueError(f"Encoder mismatch in {path}")
@@ -36,13 +39,31 @@ def load_policy(path: Path, device: torch.device):
     if raw["schema"] == "ddz_policy_v1.2":
         pol = model.export_policy()
         pol.load_state_dict(raw["model"], strict=True)
+    elif raw["schema"] == "ddz_landlord_v1":
+        from ddz.nn.landlord import LandlordPolicy
+        pol = LandlordPolicy.restore(model.export_policy(), raw)
+    elif raw["schema"] == "ddz_joint_v1":
+        from ddz.nn.joint import JointModel
+        joint = JointModel(model.cfg, landlord_only=raw.get("landlord_only", False))
+        joint.load_state_dict(raw["model"], strict=True)
+        joint.validate()
+        pol = joint.export_policy()
+    elif raw["schema"] == "ddz_team_v3":
+        from ddz.nn.calibrated import CalibratedTeam
+        pol = CalibratedTeam.restore(model.export_policy(), raw)
+    elif raw["schema"] == "ddz_team_v2":
+        from ddz.nn.landlord_focus import FocusedTeam
+        pol = FocusedTeam.restore(model.export_policy(), raw)
+    elif raw["schema"] == "ddz_team_v1":
+        from ddz.nn.farmers import TeamPolicy
+        pol = TeamPolicy.restore(model.export_policy(), raw)
     elif raw["schema"] in ("ddz_ckpt_v1.2", "ddz_ckpt_v1.3", "ddz_ckpt_v1.4", "ddz_ckpt_v1.5"):
         model.load_state_dict(raw["model"], strict=True)
         pol = model.export_policy()
     else:
         raise ValueError(f"Unsupported weights in {path}")
     return pol.to(device).eval(), dict(
-        path=str(path), sha256=sha256(data).hexdigest(), generation=raw["generation"],
+        path=str(path), sha256=fingerprint, generation=raw["generation"],
         schema=raw["schema"], trained_rule=raw["rule_id"], trained_rule_spec=raw.get("rule_spec"),
         arch=raw["arch_cfg"], total_rows=raw["total_rows"],
     )
@@ -67,11 +88,8 @@ def lineups(seed: int, mode: str):
         yield -1, -1, [1, 1, 1]  # All-B control for matched single-seat replacements.
 
 
-@torch.inference_mode()
-def greedy(policy, b: dict, device, bf16: bool, shared_bid: bool):
-    # Only the actor fields from EnvPool are passed to the policy.
-    if hasattr(policy, "choose"):
-        return policy.choose(b)
+def actor_inputs(policy, b: dict, device):
+    """Use the same public history window in matches, training forks and ablations."""
     hist, mask = b["hist"], b["mask"]
     if not policy.cfg.uses_gru and hist.shape[1] > 16:
         # Mixed GRU/conv matchup. Retain the last 16 events of each valid prefix.
@@ -84,6 +102,15 @@ def greedy(policy, b: dict, device, bf16: bool, shared_bid: bool):
 
     obs = ActorBatch(tensor(b["cards"]), tensor(b["public"]), tensor(hist), tensor(mask))
     legal = CSR(tensor(b["legal_rec"]), tensor(b["offsets"]))
+    return obs, legal
+
+
+@torch.inference_mode()
+def greedy(policy, b: dict, device, bf16: bool, shared_bid: bool):
+    # Only the actor fields from EnvPool are passed to the policy.
+    if hasattr(policy, "choose"):
+        return policy.choose(b)
+    obs, legal = actor_inputs(policy, b, device)
     owner = segment_owner(legal.offsets, total_actions=len(legal.rec))
     with torch.amp.autocast("cuda", dtype=torch.bfloat16, enabled=bf16):
         logits = policy.act_logits(obs, legal, owner=owner)

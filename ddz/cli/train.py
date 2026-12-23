@@ -17,9 +17,11 @@ from torch.utils.tensorboard import SummaryWriter
 import yaml
 
 from ddz import _ddz_cpp
+from ddz.nn.export import SPECIALIST_SCHEMAS
 from ddz.bots import HeuristicBot
 from ddz.env.rules import load_rule_spec
 from ddz.nn.model import Model, load_arch_config
+from ddz.nn.joint import JointModel, decision_counts
 from ddz.obs.schema import encoder_hash
 from ddz.train.checkpoint import load_checkpoint, save_checkpoint, save_policy_only
 from ddz.train.collector import Collector
@@ -28,6 +30,7 @@ from ddz.train.eval_fast import evaluate_paired_vs_bot
 from ddz.train.faults import LivenessFault
 from ddz.train.league import DEAL_SCHEME, LeaguePool
 from ddz.train.learner import Learner, LearnerConfig
+from ddz.train.landlord_focus import select_landlord, situations
 
 
 def configure_training(args, learner, generation):
@@ -110,8 +113,14 @@ def train_main(args: argparse.Namespace) -> None:
     }
 
     torch.manual_seed(args.seed)
-    model = Model(arch_cfg)
-    pcounts = model.count_parameters()
+    if args.joint and (not args.resume or rule.rule_id != "classic_rob_v1"
+                       or args.freeze_backbone_gens or args.zero_init_bid):
+        raise ValueError("Joint training requires a prepared classic_rob_v1 checkpoint and fixed backbone")
+    if args.landlord_only and not args.joint:
+        raise ValueError("--landlord-only requires --joint")
+    model = JointModel(arch_cfg, landlord_only=args.landlord_only) if args.joint else Model(arch_cfg)
+    manifest["parameters"] = model.count_parameters()
+    pcounts = manifest["parameters"]
 
     use_compile = bool(hw.get("compile", False)) and not bool(getattr(args, "no_compile", False))
     learner_cfg = LearnerConfig(
@@ -161,6 +170,9 @@ def train_main(args: argparse.Namespace) -> None:
     episodes_per_gen = int(args.episodes_per_gen or hw["episodes_per_gen_init"])
     target_rows_min = int(hw["target_rows_min"])
     target_rows_max = int(hw["target_rows_max"])
+    if args.landlord_only:
+        target_rows_min //= 4
+        target_rows_max //= 4
     best_eval_score = float("-inf")
 
     if args.resume:
@@ -189,6 +201,8 @@ def train_main(args: argparse.Namespace) -> None:
             manifest["init_sha256"] = file_digest(source, "sha256").hexdigest()
             source.seek(0)
             ckpt = torch.load(source, map_location=device, weights_only=False)
+        if ckpt.get("schema") in SPECIALIST_SCHEMAS:
+            raise ValueError("Specialist weights require joint preparation or --joint --resume")
         learner.model.load_state_dict(ckpt.get("model", ckpt), strict=False)
         if args.zero_init_bid:
             learner.model.bid_head.zero_init_output()
@@ -201,6 +215,10 @@ def train_main(args: argparse.Namespace) -> None:
     if args.max_gens > 0 and generation >= args.max_gens:
         print(f"[Done] Already at gen={generation}. No files written.")
         return
+    if args.landlord_anchor:
+        if not args.landlord_only or not league.initial_anchor:
+            raise ValueError("Landlord anchoring requires the P4-2 starting policy")
+        learner.landlord_reference = league.initial_anchor.policy
     teacher = configure_training(args, learner, generation)
     if learner.plan:
         manifest["training_plan"] = asdict(learner.plan)
@@ -229,6 +247,16 @@ def train_main(args: argparse.Namespace) -> None:
             if args.challenger:
                 league.import_opponent(args.challenger, template, rule.rule_id, generation, challenger=True)
             del template
+    if args.p5:
+        from ddz.train import selfplay
+        p5 = json.loads(Path(args.p5).read_text())
+        if (not args.joint or args.landlord_only or teacher or not 1 <= p5['per_role'] <= 64
+                or p5['interval'] < 1 or selfplay.teacher_info() != p5['teacher']):
+            raise ValueError('Invalid P5 teacher or joint configuration')
+        league.set_champions(p5['files'], learner.publish(), rule.rule_id, generation)
+        manifest['p5'] = p5
+    elif league.champions:
+        raise ValueError('Resume a P5 checkpoint through the P5 registry')
     manifest.update(rule_spec=asdict(rule), learner_config=asdict(learner_cfg),
                     start_generation=generation, start_episode_id=next_episode_id,
                     deal_scheme=DEAL_SCHEME, args=vars(args), sampler=sampler, league=league.describe())
@@ -334,10 +362,19 @@ def train_main(args: argparse.Namespace) -> None:
             hist_cap=16,
             redeal_zero_bootstrap=redeal_zero_bootstrap,
         )
-        league_stats = league.outcomes(collector.pool.episode_results(include_actions=False), generation - 1)
+        search_due = bool(args.p5 and (generation - manifest['start_generation'] - 1) % p5['interval'] == 0)
+        episodes = collector.pool.episode_results(include_actions=search_due)
+        league_stats = league.outcomes(episodes, generation - 1)
 
         # 2. MC-PPO update
+        if args.landlord_only:
+            batch = select_landlord(batch)
+            cstats = replace(cstats, num_rows=batch.num_rows, total_actions=batch.total_actions,
+                             forced_train_rows=0)
         tstats = learner.update(batch, generation=generation, teacher=teacher)
+        if search_due:
+            search = selfplay.distill(learner, current_policy, episodes, generation, p5['per_role'], run_dir)
+            print(f"  [P5] gen={generation} {search}", flush=True)
         if device.type == "cuda":
             torch.cuda.synchronize()
         gen_wall = time.perf_counter() - gen_t0
@@ -444,6 +481,15 @@ def train_main(args: argparse.Namespace) -> None:
             "vram_gib": vram_gib,
             "rss_gib": rss_gib,
         }
+        if search_due:
+            rec["search"] = search
+        if args.joint:
+            rec["joint_decisions"] = decision_counts(batch)
+            if args.landlord_only:
+                rec["loss_anchor"] = tstats.loss_anchor
+                rec["landlord_focus"] = {k: int(v.sum()) for k, v in situations(batch.public).items()}
+            for key, count in rec["joint_decisions"].items():
+                writer.add_scalar(f"decisions/{key}", count, generation)
         for k in (
             "rows_per_s", "dec_per_s", "loss_pi", "loss_v", "loss_b",
             "lr", "loss_teacher", "teacher_s", "entropy", "approx_kl", "adv_rms", "adv_clip_frac",
@@ -552,6 +598,11 @@ def main(argv: Sequence[str] | None = None) -> None:
     parser.add_argument("--eval-seeds", type=int, default=30)
     parser.add_argument("--freeze-backbone-gens", type=int, default=0)
     parser.add_argument("--zero-init-bid", action="store_true")
+    parser.add_argument("--landlord-anchor", action="store_true",
+                        help="Regularize against the original P4-2 league anchor")
+    parser.add_argument("--landlord-only", action="store_true", help="Resume P4-2 landlord training")
+    parser.add_argument("--joint", action="store_true", help="Resume joint landlord and farmer play PPO")
+    parser.add_argument("--p5", help="Verified champion list and search schedule for a P5 stage")
     parser.add_argument("--init", type=str, default=None)
     parser.add_argument("--resume", type=str, default=None)
     parser.add_argument("--max-gens", type=int, default=0, help="Absolute generation limit, including generations before resume (0 = unlimited)")

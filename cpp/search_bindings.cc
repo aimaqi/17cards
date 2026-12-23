@@ -57,6 +57,44 @@ RootSnapshot build_root_from_arrays(
 }  // namespace
 
 PYBIND11_MODULE(_ddz_search_cpp, m) {
+    m.def("closing_moves",
+          [](const py::array_t<uint8_t, py::array::c_style>& cards,
+             const py::array_t<uint8_t, py::array::c_style>& pub,
+             const py::array_t<uint8_t, py::array::c_style>& actions,
+             const py::array_t<int64_t, py::array::c_style | py::array::forcecast>& offsets,
+             bool allow_lower_bombs, bool recapture, int landlord_chain) {
+              if (cards.ndim() != 3 || cards.shape(1) != CARDS_PLANES ||
+                  cards.shape(2) != NUM_RANKS || pub.ndim() != 2 ||
+                  pub.shape(0) != cards.shape(0) || pub.shape(1) != PUBLIC_BYTES ||
+                  actions.ndim() != 2 || actions.shape(1) != ACTION_REC_BYTES ||
+                  offsets.ndim() != 1 || offsets.shape(0) != cards.shape(0)+1)
+                  throw std::invalid_argument("Invalid closing-move batch");
+              py::array_t<uint8_t> result(actions.shape(0));
+              {
+                  py::gil_scoped_release release;
+                  closing_moves(cards.data(), pub.data(), cards.shape(0), actions.data(),
+                                actions.shape(0), offsets.data(), result.mutable_data(), allow_lower_bombs,
+                                recapture, landlord_chain);
+              }
+              return result;
+          }, py::arg("cards").noconvert(), py::arg("public").noconvert(),
+          py::arg("actions").noconvert(), py::arg("offsets"), py::arg("allow_lower_bombs") = false,
+          py::arg("recapture") = false, py::arg("landlord_chain") = 0);
+    m.def("plan_hands",
+          [](const py::array_t<uint8_t, py::array::c_style>& hands, int num_threads,
+             const std::string& rule) {
+              if (hands.ndim() != 2 || hands.shape(1) != NUM_RANKS)
+                  throw std::invalid_argument("Expected hands[N, 15]");
+              const RuleConfig cfg = make_rule_config(rule);
+              py::array_t<uint16_t> out({hands.shape(0), py::ssize_t(HAND_PLAN_SIZE)});
+              {
+                  py::gil_scoped_release release;
+                  plan_hands(hands.data(), static_cast<size_t>(hands.shape(0)),
+                             out.mutable_data(), num_threads, cfg);
+              }
+              return out;
+          }, py::arg("hands").noconvert(), py::arg("num_threads") = 1,
+          py::arg("rule") = "classic_rob_v1");
     m.doc() = "C++17 Inference Search Engine: Belief DP, Alpha-Beta Endgame, Batched Rollout (SPEC v1.2)";
 
     m.def("steady_clock_ns", []() -> int64_t {

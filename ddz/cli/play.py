@@ -100,8 +100,8 @@ def prompt_human_bid(phase: Phase, legal: Sequence[Action]) -> Action:
     yes_act = next(a for a in legal if a.kind == yes_k)
 
     while True:
-        raw = input(f"请选择 [0/n={no_txt}, 1/y={yes_txt}, q=退出]: ").strip().lower()
-        if raw in ("q", "quit", "exit"):
+        raw = input(f"请选择 [0/n={no_txt}, 1/y={yes_txt}, exit=退出]: ").strip().lower()
+        if raw == "exit":
             raise KeyboardInterrupt
         if raw in ("0", "n", "no", ""):
             return no_act
@@ -128,17 +128,17 @@ def prompt_human_play(legal: Sequence[Action], recent_events: Sequence[str]) -> 
     show_legal(limit_per_kind=10 if len(legal) <= 45 else 6)
 
     while True:
-        raw = input("轮到你出牌 (编号 / 牌面 / p过牌 / all看全表 / h看历史 / q退出): ").strip()
+        raw = input("轮到你出牌 (编号 / 牌面 / p过牌 / all看全表 / h看历史 / exit退出): ").strip()
         low = raw.lower()
 
-        if low in ("q", "quit", "exit"):
+        if low == "exit":
             raise KeyboardInterrupt
         if low in ("h", "hist", "history"):
             print("完整本局动态:")
             for i, ev in enumerate(recent_events, 1):
                 print(f"  {i:2d}. {ev}")
             continue
-        if low in ("all", "a", "ls"):
+        if low in ("all", "ls"):
             show_legal(limit_per_kind=999)
             continue
         if low in ("p", "pass", "过", "不出", ""):
@@ -290,8 +290,8 @@ def play_interactive(args: argparse.Namespace) -> None:
                     print("*" * 68)
                     break
 
-            again = input("\n再来一局？[回车/y 继续, n 退出]: ").strip().lower()
-            if again in ("n", "no", "q", "quit"):
+            again = input("\n再来一局？[回车/y 继续, n/exit 退出]: ").strip().lower()
+            if again in ("n", "no", "exit"):
                 break
 
     except (KeyboardInterrupt, EOFError):

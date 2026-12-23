@@ -366,6 +366,64 @@ def test_advisor_compact_dx_input_and_formatting():
     assert _fmt_action(rocket) == "王炸[X D]"
 
 
+def test_cli_q_plays_queen_and_exit_quits(monkeypatch):
+    import argparse
+    import pytest
+    from ddz.cli.advisor import run_advisor
+    from ddz.cli.play import prompt_human_play
+
+    # 1. play.py: 'q' plays single Q, 'a' plays single A, 'exit' raises KeyboardInterrupt
+    hand = parse_cards_text("Q A 2")
+    raw = _ddz_cpp.generate_legal_play_moves(hand, bytes(19), True, "classic_rob_v1")
+    legal = [Action.from_bytes(raw[i].tobytes()) for i in range(raw.shape[0])]
+
+    monkeypatch.setattr("builtins.input", lambda _: "q")
+    act_q = prompt_human_play(legal, [])
+    assert act_q.kind == ActionKind.SINGLE and act_q.counts == tuple(parse_cards_text("Q").tolist())
+
+    monkeypatch.setattr("builtins.input", lambda _: "a")
+    act_a = prompt_human_play(legal, [])
+    assert act_a.kind == ActionKind.SINGLE and act_a.counts == tuple(parse_cards_text("A").tolist())
+
+    monkeypatch.setattr("builtins.input", lambda _: "exit")
+    with pytest.raises(KeyboardInterrupt):
+        prompt_human_play(legal, [])
+
+    # 2. advisor.py: typing 'q' for my play and opponent play must record Q (NOT exit); 'exit' exits cleanly
+    inputs = iter([
+        "3345567890JQQKA2X",  # 17 cards (contains Q)
+        "0",                  # seat 0 calls first
+        "1",                  # seat 0 calls
+        "0",                  # seat 1 no rob
+        "0",                  # seat 2 no rob
+        "44Q",                # 3 bottom cards (seat 0 is landlord, leads first)
+        "",                   # no doubles
+        "q",                  # seat 0 plays single Q (must NOT exit!)
+        "",                   # seat 1 pass
+        "",                   # seat 2 pass
+        "3",                  # seat 0 leads single 3
+        "q",                  # seat 1 (opponent) plays single Q (must NOT exit!)
+        "",                   # seat 2 pass
+        "exit",               # seat 0 exits cleanly
+    ])
+    monkeypatch.setattr("builtins.input", lambda _: next(inputs))
+    args = argparse.Namespace(
+        checkpoint="__nonexistent_init__.pt",
+        arch="small_v1",
+        rule="classic_rob_v1",
+        search_profile="none",
+        watchdog=False,
+        device="cpu",
+        farmer_cover=None,
+        finish_guard=False,
+        seed=42,
+    )
+    run_advisor(args)
+    # Every input up to and including 'exit' must have been consumed (meaning 'q' did NOT abort early)
+    with pytest.raises(StopIteration):
+        next(inputs)
+
+
 @pytest.mark.parametrize("rule_id", ["dz_fixed_v1", "classic_rob_v1"])
 def test_random_and_heuristic_games_stress(rule_id: str):
     env = Env()

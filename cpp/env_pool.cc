@@ -148,6 +148,41 @@ void EnvPool::reset_generation(const std::vector<EpisodeSpec>& plan, bool increm
     });
 }
 
+void EnvPool::reset_prefixes(const std::vector<EpisodeSpec>& plan,
+                             const std::vector<std::vector<int32_t>>& prefixes) {
+    if (prefixes.size() != plan.size() || plan.size() > slots_.size()) {
+        throw std::invalid_argument("Expected one concurrent slot per prefix");
+    }
+    // Reject bad rules on the calling thread before dispatch to the workers.
+    for (const auto& spec : plan) make_rule_config(spec.rule_id);
+    reset_generation(plan);
+    std::vector<size_t> cursor(plan.size());
+    std::vector<int32_t> ids, seats, picks;
+    std::vector<float> logps;
+    while (true) {
+        ids.clear();
+        seats.clear();
+        picks.clear();
+        for (size_t i = 0; i < plan.size(); ++i) {
+            if (cursor[i] == prefixes[i].size()) continue;
+            const auto& slot = slots_[i];
+            if (!slot.active) throw std::invalid_argument("Prefix extends past settlement");
+            for (int s = 0; s < 3; ++s) {
+                if (!slot.seat_pending[s]) continue;
+                if (cursor[i] == prefixes[i].size()) {
+                    throw std::invalid_argument("Prefix cuts a simultaneous double");
+                }
+                ids.push_back(static_cast<int32_t>(i));
+                seats.push_back(s);
+                picks.push_back(prefixes[i][cursor[i]++]);
+            }
+        }
+        if (ids.empty()) break;
+        logps.assign(ids.size(), 0.f);
+        step_batches(ids, seats, picks, logps);
+    }
+}
+
 bool EnvPool::is_done() const noexcept {
     return completed_.size() >= plan_.size();
 }

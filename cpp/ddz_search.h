@@ -8,6 +8,15 @@
 
 namespace ddz {
 
+// Exact partitions into uncontested leads for a visible hand of 0..20 cards.
+constexpr int HAND_PLAN_SIZE = 10;
+void plan_hands(const uint8_t* hands, size_t count, uint16_t* out,
+                int num_threads, const RuleConfig& cfg);
+void closing_moves(const uint8_t* cards, const uint8_t* pub, size_t count,
+                   const uint8_t* actions, size_t num_actions, const int64_t* offsets,
+                   uint8_t* allowed, bool allow_lower_bombs = false, bool recapture = false,
+                   int landlord_chain = 0);
+
 // ============================================================
 // 1. Exact Log-Space Suffix DP Belief Sampler (SPEC Section 5.1)
 // ============================================================

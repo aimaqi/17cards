@@ -280,6 +280,8 @@ PYBIND11_MODULE(_ddz_cpp, m) {
         .def("reset_generation", &EnvPool::reset_generation,
              py::arg("plan"), py::arg("incremental") = false, py::arg("defer_forced") = false,
              py::call_guard<py::gil_scoped_release>())
+        .def("reset_prefixes", &EnvPool::reset_prefixes,
+             py::arg("plan"), py::arg("prefixes"), py::call_guard<py::gil_scoped_release>())
         .def("is_done", &EnvPool::is_done)
         .def("active_count", &EnvPool::active_count)
         .def("completed_count", &EnvPool::completed_count)

@@ -54,6 +54,8 @@ pybind11_add_module(_ddz_search_cpp MODULE
   cpp/table.cc
   cpp/belief_dp.cc
   cpp/alphabeta.cc
+  cpp/hand_plan.cc
+  cpp/closing.cc
   cpp/batched_rollout.cc
   cpp/search_bindings.cc
 )

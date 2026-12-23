@@ -17,6 +17,7 @@ from ddz.obs.schema import encoder_hash
 
 
 DEAL_SCHEME = "episode_permutation_v1"
+P5_OFFSET = 1 << 57
 
 
 def deal_seed(seed: int, episode_id: int) -> int:
@@ -64,6 +65,8 @@ class LeaguePool:
         self.initial_anchor: AnchorEntry | None = None
         self.recent_anchors: List[AnchorEntry] = []
         self.milestones: List[AnchorEntry] = []
+        self.champions: List[AnchorEntry] = []
+        self.champion_cursor = 0
         self.challenger: AnchorEntry | None = None
         self.milestone_interval = 0
         self.milestone_capacity = 0
@@ -79,7 +82,7 @@ class LeaguePool:
         entries = {}
         if self.initial_anchor:
             entries[self.initial_anchor.policy_id] = self.initial_anchor
-        for a in [*self.recent_anchors, *self.milestones]:
+        for a in [*self.recent_anchors, *self.milestones, *self.champions]:
             entries[a.policy_id] = a
         if self.challenger:
             entries[self.challenger.policy_id] = self.challenger
@@ -92,6 +95,8 @@ class LeaguePool:
             recent_ids=[a.policy_id for a in self.recent_anchors],
             milestone_ids=[a.policy_id for a in self.milestones],
             challenger_id=self.challenger.policy_id if self.challenger else None,
+            **(dict(champion_ids=[a.policy_id for a in self.champions], deal_offset=P5_OFFSET,
+                    champion_cursor=self.champion_cursor) if self.champions else {}),
             versions={pid: dict(generation=a.generation, file_sha256=a.file_sha256,
                                 legacy_rule=a.legacy_rule) for pid, a in self._entries().items()},
         )
@@ -124,6 +129,15 @@ class LeaguePool:
         recent, milestones = state["recent_ids"], state.get("milestone_ids", [])
         challenger = state.get("challenger_id")
         referenced = set(recent + milestones + [initial, challenger]) - {None}
+        champs = state.get("champion_ids", [])
+        if (set(champs) & referenced or len(set(champs)) != len(champs) or len(champs) > 4
+                or state.get("deal_offset", 0) != (P5_OFFSET if champs else 0)
+                or (champs and (not state.get("interval") or state.get("champion_cursor", -1) < 0))
+                or any(i not in entries or not entries[i].file_sha256 for i in champs)):
+            raise ValueError("Invalid champion pool")
+        referenced.update(champs)
+        self.champion_cursor = state.get("champion_cursor", 0)
+        self.champions = [entries[i] for i in champs]
         if (referenced != set(entries) or len(set(recent)) != len(recent)
                 or len(set(milestones)) != len(milestones)
                 or len(recent) > self.max_recent_anchors or len(milestones) > state.get("capacity", 0)):
@@ -168,20 +182,47 @@ class LeaguePool:
             i = min(range(1, len(versions) - 1), key=lambda i: versions[i+1] - versions[i-1])
             self.milestones.pop(i)
 
-    def import_opponent(self, path, template, rule_id, current_generation, *, challenger=False):
-        """Import a frozen deployment file. No optimizer, extra RNG draws or future policies."""
-        if not self.milestone_interval:
-            raise ValueError("Enable the long league before importing opponents")
+    def _read_opponent(self, path, template, rule_id):
         data = Path(path).read_bytes()
         file_sha = sha256(data).hexdigest()
         raw = torch.load(BytesIO(data), map_location="cpu", weights_only=True)
-        if (raw.get("schema") != "ddz_policy_v1.2" or raw.get("encoder_hash") != encoder_hash()
+        if (raw.get("schema") != getattr(template, "schema", "ddz_policy_v1.2")
+                or raw.get("farmer_cover", "off") != getattr(template, "cover", "off")
+                or raw.get("encoder_hash") != encoder_hash()
                 or raw.get("arch_cfg") != asdict(template.cfg) or raw.get("rule_id") != rule_id):
             raise ValueError(f"Incompatible frozen policy: {path}")
         legacy = "rule_spec" not in raw
         if not legacy and raw["rule_spec"] != asdict(load_rule_spec(rule_id)):
             raise ValueError(f"Frozen policy rule mismatch: {path}")
         generation = raw["generation"]
+        policy = copy.deepcopy(template).to(self.device).eval().requires_grad_(False)
+        policy.load_state_dict(raw["model"], strict=True)
+        if not all(torch.isfinite(t).all() for t in raw["model"].values()):
+            raise ValueError(f"Non-finite frozen policy: {path}")
+        return AnchorEntry(self._next_pid, generation, policy, file_sha, legacy)
+
+    def set_champions(self, files, template, rule_id, generation):
+        """Pin verified champions separately from rotating snapshots."""
+        if not self.milestone_interval or not 1 <= len(files) <= 4 or self.active_anchors_per_gen != 2:
+            raise ValueError("Expected a long league with two active policies and 1-4 champions")
+        pool = []
+        for path, expected in files:
+            a = self._read_opponent(path, template, rule_id)
+            if (a.legacy_rule or a.file_sha256 != expected or not 0 <= a.generation <= generation
+                    or any(b.file_sha256 == expected for b in pool)):
+                raise ValueError("Invalid champion identity or generation")
+            a.policy_id += len(pool)
+            pool.append(a)
+        if [a.file_sha256 for a in pool] != [a.file_sha256 for a in self.champions]:
+            self._next_pid += len(pool)
+            self.champions = pool
+
+    def import_opponent(self, path, template, rule_id, current_generation, *, challenger=False):
+        """Import a frozen deployment file. No optimizer, extra RNG draws or future policies."""
+        if not self.milestone_interval:
+            raise ValueError("Enable the long league before importing opponents")
+        entry = self._read_opponent(path, template, rule_id)
+        generation, file_sha = entry.generation, entry.file_sha256
         if not 0 <= generation < current_generation:
             raise ValueError(f"Expected a past generation in {path}")
         for a in self._entries().values():
@@ -193,11 +234,6 @@ class LeaguePool:
             raise ValueError(f"Generation {generation} already present in league")
         if not challenger and len(self.milestones) >= self.milestone_capacity:
             raise ValueError("Too many imported milestones for configured capacity")
-        policy = copy.deepcopy(template).to(self.device).eval().requires_grad_(False)
-        policy.load_state_dict(raw["model"], strict=True)
-        if not all(torch.isfinite(t).all() for t in raw["model"].values()):
-            raise ValueError(f"Non-finite frozen policy: {path}")
-        entry = AnchorEntry(self._next_pid, generation, policy, file_sha, legacy)
         self._next_pid += 1
         if challenger:
             self.challenger = entry
@@ -224,6 +260,14 @@ class LeaguePool:
 
     def _active_pids(self):
         recent = [a.policy_id for a in self.recent_anchors]
+        if self.champions:
+            old = self.champions[self.champion_cursor % len(self.champions)]
+            self.champion_cursor += 1
+            peers = [a for a in self.recent_anchors if a.generation != old.generation]
+            past = [a for a in self.milestones if a.generation != old.generation]
+            if past and (not peers or self._long_rng.random() < .2):
+                peers = past
+            return [old.policy_id] + ([peers[self._long_rng.integers(len(peers))].policy_id] if peers else [])
         historical = [a.policy_id for a in self._entries().values()
                       if a.policy_id not in recent and a is not self.challenger and a.generation > 0]
         if not self.milestone_interval or not (historical or self.challenger):
@@ -256,7 +300,7 @@ class LeaguePool:
         plan: List[_ddz_cpp.EpisodeSpec] = []
         ep_id = int(next_episode_id)
         for _ in range(num_episodes):
-            seed = deal_seed(self.seed, ep_id)
+            seed = deal_seed(self.seed, ep_id + (P5_OFFSET if self.champions else 0))
             seat_pol = [0, 0, 0]
             if active_pids:
                 u = float(self._rng.random())
@@ -328,7 +372,7 @@ class LeaguePool:
         versions = {0: dict(generation=behavior_generation, source="current")}
         for pid in sorted(active - {0}):
             a = entries[pid]
-            source = ("recent" if pid in recent else "challenger" if a is self.challenger
+            source = ("champion" if a in self.champions else "recent" if pid in recent else "challenger" if a is self.challenger
                       else "initial" if a is self.initial_anchor else "milestone")
             versions[pid] = dict(generation=a.generation, source=source)
         return dict(versions=versions, frozen_seat_counts=frozen_counts, mixed_farmers=heterogeneous,

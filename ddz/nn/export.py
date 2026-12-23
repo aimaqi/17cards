@@ -10,6 +10,9 @@ from ddz.env.types import ActorBatch, CSR
 from ddz.obs.csr import segment_owner
 from ddz.obs.encoder import expand_actions, expand_cards, expand_hist, expand_public
 
+TEAM_SCHEMAS = ("ddz_team_v1", "ddz_team_v2", "ddz_team_v3")
+SPECIALIST_SCHEMAS = ("ddz_landlord_v1", *TEAM_SCHEMAS, "ddz_joint_v1")
+
 if TYPE_CHECKING:
     from ddz.nn.model import ArchConfig, Model
 

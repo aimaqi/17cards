@@ -189,6 +189,14 @@ def _run(args, stack):
                 bid_controller=("none" if args.mode == "fixed" else
                                 "both fixed H>=4/6/7" if args.mode == "shared" else
                                 "A native, B fixed H>=4/6/7" if args.opponent else "per-seat"))
+    if getattr(a, "landlord_chain", 0) or getattr(b, "landlord_chain", 0):
+        # Closing runs inside the policy even when the rollout search is off.
+        from ddz import _ddz_search_cpp
+        meta["closing_sha256"] = digest(Path(_ddz_search_cpp.__file__))
+    rocket_mode = max(getattr(actor, "landlord_chain", 0) for actor in (a, b))
+    if rocket_mode >= 3:
+        from ddz.nn.closing import implementation_digest
+        meta["rocket_sha256"] = implementation_digest(rocket_mode)
     summary = folder / "summary.json"
     summary.write_text(json.dumps(meta, indent=2))
     path = folder / "matches.jsonl"

@@ -23,6 +23,9 @@ def summarize(rows, epochs, warmup=0.0):
     high_rows = 0
     high_sq = high_clipped = teacher_s = teacher_loss = 0.
     teacher_counts = Counter()
+    joint_decisions = Counter()
+    focus = Counter()
+    anchor_loss = 0.
     peak = dict(peak_allocated_gib=0, peak_reserved_gib=0, rss_gib=0)
     seat_counts = [0, 0, 0]
     for r in rows:
@@ -67,6 +70,9 @@ def summarize(rows, epochs, warmup=0.0):
             teacher_counts.update(counts)
             teacher_s += r["teacher_s"]
             teacher_loss += r["loss_teacher"] * r["updated_rows"]
+        focus.update(r.get("landlord_focus", {}))
+        anchor_loss += r.get("loss_anchor", 0.) * r["updated_rows"]
+        joint_decisions.update(r.get("joint_decisions", {}))
         totals.update({k: r[k] for k in keys})
         totals.update(generations=1, wall_s=elapsed)
         if r["completed_epochs"] == epochs:
@@ -107,6 +113,11 @@ def summarize(rows, epochs, warmup=0.0):
             high_adv_clip_frac=high_clipped / high_rows if high_rows else None,
             teacher_counts=dict(teacher_counts), teacher_s=teacher_s,
             loss_teacher=teacher_loss / totals["updated_rows"] if totals["updated_rows"] else None)
+    if focus:
+        diagnostics["landlord_focus"] = dict(focus)
+        diagnostics["loss_anchor"] = anchor_loss / max(1, totals["updated_rows"])
+    if joint_decisions:
+        diagnostics["joint_decisions"] = dict(joint_decisions)
     return dict(first_generation=first, last_generation=previous["gen"], totals=totals, rates=rates,
                 diagnostics=diagnostics,
                 peaks=peak, frozen_seat_counts=seat_counts, frozen_seats_by_source=sources,

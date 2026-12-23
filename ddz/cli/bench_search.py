@@ -25,9 +25,15 @@ def traces(policy, device, offset, count):
     """One all-policy table per seed. Fixed batch size keeps prefixes reproducible."""
     if offset < 0 or count < 1 or offset + count > 2**62:
         raise ValueError('Invalid development range')
+    yield from policy_traces(policy, device, range(DEV_BASE + offset, DEV_BASE + offset + count))
+
+
+def policy_traces(policy, device, seeds):
+    """Run all-policy deals from an explicit seed sequence, in the supplied order."""
+    count = len(seeds)
     pool = _ddz_cpp.EnvPool(8, 16, False)
     for start in range(0, count, 128):
-        specs = [_ddz_cpp.EpisodeSpec(i, DEV_BASE + offset + i, RULE, [0, 0, 0])
+        specs = [_ddz_cpp.EpisodeSpec(i, seeds[i], RULE, [0, 0, 0])
                  for i in range(start, min(start + 128, count))]
         pool.reset_generation(specs)
         while not pool.is_done():

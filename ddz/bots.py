@@ -9,7 +9,7 @@ import numpy as np
 import torch
 
 from ddz.env.types import Action, ActionKind, Phase, PolicyView
-from ddz.nn.export import PolicyOnly
+from ddz.nn.export import PolicyOnly, SPECIALIST_SCHEMAS
 from ddz.nn.model import Model, load_arch_config
 from ddz.obs.csr import segment_sample
 from ddz.obs.encoder import Encoder
@@ -222,6 +222,12 @@ class NeuralBot(BaseBot):
         model = Model(cfg)
         if checkpoint_path is not None:
             ckpt = torch.load(str(checkpoint_path), map_location="cpu", weights_only=True)
+            if ckpt.get("schema") in SPECIALIST_SCHEMAS:
+                from ddz.train.arena import load_policy
+                self.policy, _ = load_policy(Path(checkpoint_path), self.device)
+                self.full_history = self.policy.cfg.uses_gru
+                self.name = f"NeuralBot({ckpt['schema']}:{Path(checkpoint_path).name})"
+                return
             state = ckpt.get("model", ckpt)
             model.load_state_dict(state, strict=False)
             self.name = f"NeuralBot({arch_profile}:{Path(checkpoint_path).name})"
