@@ -18,6 +18,7 @@
 *.mmap
 
 # Training runs, logs, replays, datasets & eval dumps
+/cv/
 runs/
 checkpoints/
 weights/

@@ -412,6 +412,24 @@ def run_advisor(args: argparse.Namespace) -> None:
             print(f"  [搜索进程异常，已回退。按 r 重载] {search_pol.error}")
         return result
 
+    if getattr(args, "screen", False) or getattr(args, "video", None):
+        try:
+            from ddz.cli.vision import run_vision
+            print(f"  当前模型  {model_label}  |  {device}  |  {profile.profile_id}")
+            run_vision(args, analyze, policy.cfg.uses_gru, _fmt_action)
+        except ModuleNotFoundError as exc:
+            if exc.name != "cv2":
+                raise
+            raise SystemExit("缺少 OpenCV，请在 ddz 环境安装 opencv-python-headless") from exc
+        except (OSError, ValueError) as exc:
+            raise SystemExit(f"识别模式启动或运行失败  {exc}") from exc
+        except KeyboardInterrupt:
+            print("\n已停止识别。")
+        finally:
+            if isolated:
+                search_pol.close()
+        return
+
     print("\n" + "#" * 72)
     print("  DDZ 网战实时 AI 指挥军师 (SPEC v1.2)")
     print(f"  当前模型: {model_label}")
@@ -698,7 +716,19 @@ def main(argv: Sequence[str] | None = None) -> None:
     parser.add_argument("--finish-guard", action="store_true",
                         help="当公开信息可证明本手出完已达最高分时直接出完")
     parser.add_argument("--seed", type=int, default=2026)
+    source = parser.add_mutually_exclusive_group()
+    source.add_argument("--screen", action="store_true", help="实时识别 Windows 欢乐斗地主窗口")
+    source.add_argument("--video", help="从本地录屏回放识别和决策")
+    parser.add_argument("--region", metavar="X,Y,W,H", help="指定含标题栏的完整游戏窗口像素区域")
+    parser.add_argument("--vision-fps", type=int, default=10, help="识别采样帧率，默认 10")
     args = parser.parse_args(argv)
+    if args.screen or args.video:
+        if args.rule != "classic_rob_v1":
+            parser.error("画面识别仅适用于 classic_rob_v1")
+        if not 5 <= args.vision_fps <= 30:
+            parser.error("--vision-fps 需在 5 到 30 之间")
+    elif args.region:
+        parser.error("--region 需要 --screen 或 --video")
     run_advisor(args)
 
 

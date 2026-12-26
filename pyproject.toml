@@ -19,6 +19,7 @@ dependencies = [
 ]
 
 [project.optional-dependencies]
+vision = ["opencv-python-headless>=4.10,<5"]
 dev = [
     "pytest>=8.0",
     "tensorboard>=2.16",
@@ -27,6 +28,9 @@ dev = [
 [tool.setuptools.packages.find]
 where = ["."]
 include = ["ddz*"]
+
+[tool.setuptools.package-data]
+"ddz.vision" = ["glyphs.png", "capture.ps1"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]
