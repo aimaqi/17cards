@@ -18,6 +18,8 @@ from ddz.train.learner import Learner, LearnerConfig
 
 def run_benchmark(args: argparse.Namespace) -> None:
     torch.set_num_threads(1)
+    if args.seed is not None:
+        torch.manual_seed(args.seed)
     cfg_path = Path(args.config)
     with cfg_path.open("r", encoding="utf-8") as f:
         hw = yaml.safe_load(f)
@@ -48,7 +50,7 @@ def run_benchmark(args: argparse.Namespace) -> None:
             minibatch_states=int(hw["minibatch_states"]),
             microbatch_max_states=int(hw["microbatch_max_states"]),
             microbatch_max_actions=int(hw["microbatch_max_actions"]),
-            lr=float(hw["lr"]),
+            lr=float(hw["lr"]) if args.lr is None else args.lr,
             weight_decay=float(hw["weight_decay"]),
             grad_clip_norm=float(hw["grad_clip_norm"]),
             use_bf16=(hw.get("precision", "bf16") == "bf16"),
@@ -67,6 +69,7 @@ def run_benchmark(args: argparse.Namespace) -> None:
         device=device,
         use_bf16=(hw.get("precision", "bf16") == "bf16"),
         use_compile=use_compile,
+        incremental_gru=args.incremental_gru,
     )
     league = LeaguePool(
         device=device,
@@ -74,9 +77,10 @@ def run_benchmark(args: argparse.Namespace) -> None:
         active_anchors_per_gen=int(hw.get("active_anchors_per_gen", 2)),
     )
     if args.with_league:
-        base_pol = learner.publish()
+        # add_anchor keeps the supplied module. Allocate all eight snapshots
+        # independently so the peak includes their actual resident weights.
         for g in range(8):
-            league.add_anchor(base_pol, generation=g)
+            league.add_anchor(learner.publish(), generation=g)
 
     print("=" * 74)
     print(
@@ -87,6 +91,8 @@ def run_benchmark(args: argparse.Namespace) -> None:
         f"EnvPool={num_threads} threads x {envs_per_thread} envs = {num_threads * envs_per_thread} slots "
         f"| episodes/gen={episodes_per_gen} | full_history={arch_cfg.uses_gru} | league={len(league.recent_anchors)}"
     )
+    print(f"init_seed={args.seed} | incremental_gru={args.incremental_gru} | "
+          f"lr={learner.cfg.lr:g} | epochs={learner.cfg.ppo_epochs} | kl_stop={learner.cfg.kl_stop:g}")
     print("=" * 74)
 
     if device.type == "cuda":
@@ -116,6 +122,7 @@ def run_benchmark(args: argparse.Namespace) -> None:
     tot_replay_s = 0.0
     tot_oldv_s = 0.0
     tot_upd_s = 0.0
+    updated_rows = opt_steps = kl_stops = 0
 
     t_bench0 = time.perf_counter()
     gen = 0
@@ -140,6 +147,9 @@ def run_benchmark(args: argparse.Namespace) -> None:
         tot_replay_s += cstats.replay_s
         tot_oldv_s += tstats.old_v_s
         tot_upd_s += tstats.update_s
+        updated_rows += tstats.updated_rows
+        opt_steps += tstats.opt_steps
+        kl_stops += tstats.kl_early_stopped
 
         elapsed = time.perf_counter() - t_bench0
         if gen >= args.gens and elapsed >= args.seconds:
@@ -164,6 +174,8 @@ def run_benchmark(args: argparse.Namespace) -> None:
     print("\n" + "=" * 74)
     print(f"Benchmark Summary ({gen} gens, {wall:.2f}s wall):")
     print(f"  Valid train rows/s   : {rows_per_s:,.1f}  (SPEC floor: 2,000/s -> {rows_per_s/2000:.1f}x)")
+    print(f"  PPO work             : {updated_rows:,} row visits / {tot_rows:,} rows "
+          f"({updated_rows/tot_rows:.3f} epochs), {opt_steps} optimizer steps, {kl_stops} KL stops")
     print(f"  All-seat decisions/s : {dec_per_s:,.1f}")
     print(f"  Complete episodes/s  : {eps_per_s:,.1f}  (avg {tot_rows/max(1,tot_eps):.1f} rows/ep, {tot_actions/max(1,tot_rows):.1f} actions/row)")
     print(
@@ -181,7 +193,10 @@ def main(argv: Sequence[str] | None = None) -> None:
     parser = argparse.ArgumentParser(description="DDZ 9950X3D + 5080 closed-loop throughput benchmark")
     parser.add_argument("--config", type=str, default="configs/local_5080.yaml")
     parser.add_argument("--rule", choices=["classic_rob_v1", "dz_fixed_v1"], default="classic_rob_v1")
-    parser.add_argument("--arch", choices=["large_v1", "small_v1"], default="large_v1")
+    parser.add_argument("--arch", choices=["large_v1", "small_v1", "unified_v1_small", "unified_v1"], default="large_v1")
+    parser.add_argument("--seed", type=int, help="Torch model initialization seed")
+    parser.add_argument("--lr", type=float, help="Benchmark-only learning rate override")
+    parser.add_argument("--incremental-gru", action="store_true", help="Cache history during collection")
     parser.add_argument("--device", type=str, default="auto")
     parser.add_argument("--threads", type=int, default=0)
     parser.add_argument("--envs-per-thread", type=int, default=0)

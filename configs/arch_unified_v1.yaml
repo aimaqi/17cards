@@ -1,0 +1,12 @@
+arch_profile: unified_v1
+history_id: gru256_full
+play_head: hand_after_unified_v1
+history_dim: 256
+trunk_dim: 768
+num_res_blocks: 8
+action_dim: 128
+hand_after_dim: 128
+bid_hidden: 192
+belief_hidden: 384
+critic_hidden: [512, 384]
+num_value_bins: 85

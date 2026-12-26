@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import numpy as np
+import pytest
 import torch
 
 from ddz.env.env import Env
@@ -9,12 +10,13 @@ from ddz.nn.model import Model, load_arch_config
 from ddz.obs.encoder import Encoder
 
 
-def test_actor_and_belief_invariant_to_unknown_card_reassignment():
+@pytest.mark.parametrize("arch", ["large_v1", "unified_v1_small", "unified_v1"])
+def test_actor_and_belief_invariant_to_unknown_card_reassignment(arch):
     """SPEC Section 2: Reassigning unknown cards across hidden containers must not change
     PolicyView, bid logits, play logits, or belief logits element-wise."""
     torch.manual_seed(0)
     enc = Encoder()
-    model = Model(load_arch_config("large_v1"))
+    model = Model(load_arch_config(arch))
     policy = model.export_policy()
     policy.eval()
 

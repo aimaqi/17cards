@@ -10,7 +10,7 @@ import torch
 from ddz import _ddz_cpp
 from ddz.cli.arena import main, read_seed_file, verify
 from ddz.cli.check_finishes import audit
-from ddz.cli.compare_arena import compare
+from ddz.cli.compare_arena import compare, shared_roles
 from ddz.env.env import Env
 from ddz.nn.model import Model, load_arch_config
 from ddz.train import arena
@@ -35,6 +35,34 @@ def test_seed_pairing_statistics_and_control_exclusion():
     stats = arena.statistics([3, -1, 0, 2], 1000)
     assert stats["mean_diff"] == 1 and stats["half_means"] == [1, 1]
     assert stats == arena.statistics([3, -1, 0, 2], 1000)
+
+
+def test_shared_role_changes_rotate_landlord_and_average_both_farmers(tmp_path):
+    with (tmp_path / 'matches.jsonl').open('w') as f:
+        for j in range(3):
+            seed = arena.DEV_BASE + j
+            tables = []
+            for seat, pid, _ in arena.lineups(seed, 'shared'):
+                reward = [4, -1, -3]
+                if pid == 1 and seat == j:
+                    reward = [-6, 2, 4]
+                if pid == 0:
+                    reward = [2, 1, -3]
+                tables.append(dict(landlord=j, focal_seat=seat, focal_policy=pid,
+                                   reward=np.roll(reward, j).tolist(), picks=[0]))
+            print(json.dumps(dict(tables=tables)), file=f)
+    scores, controls, moves = shared_roles(tmp_path)
+    expected = dict(landlord=-2, farmer_down=2, farmer_up=0, per_farmer_pair=5, pair_raw=3, pair_win_pp=100)
+    assert {k: v.tolist() for k, v in scores.items()} == {k: [v]*3 for k, v in expected.items()}
+    path = tmp_path / 'matches.jsonl'
+    records = [json.loads(line) for line in path.read_text().splitlines()]
+    records[0]['tables'][-1]['picks'] = [1]
+    path.write_text(''.join(json.dumps(row) + '\n' for row in records))
+    _, check, other = shared_roles(tmp_path)
+    assert controls == check and moves != other
+    records[0]['tables'][-1]['reward'] = [-4, 1, 3]
+    path.write_text(''.join(json.dumps(row) + '\n' for row in records))
+    assert shared_roles(tmp_path)[1] != controls
 
 
 @pytest.mark.parametrize("mode", ["free", "shared", "fixed", "bid"])

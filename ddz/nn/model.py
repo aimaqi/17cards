@@ -24,8 +24,8 @@ _CONFIG_DIR = Path(__file__).resolve().parents[2] / "configs"
 @dataclass(frozen=True)
 class ArchConfig:
     arch_profile: str
-    history_id: str          # "gru128_full", "conv16_128", "conv16", "gru64_full"
-    play_head: str           # "hand_after64", "hand_after", "dot64"
+    history_id: str          # e.g. "gru256_full", "gru128_full", "conv16_128"
+    play_head: str           # e.g. "hand_after_unified_v1", "hand_after64", "dot64"
     history_dim: int
     trunk_dim: int
     num_res_blocks: int
@@ -95,17 +95,21 @@ class Model(nn.Module):
             self.history = Conv16History(hidden_dim=cfg.history_dim)
 
         trunk_in = ACTOR_STATIC_DIM + self.history.out_dim
-        self.trunk = StateTrunk(
-            in_dim=trunk_in,
-            trunk_dim=cfg.trunk_dim,
-            num_res_blocks=cfg.num_res_blocks,
-        )
-        self.play_head = PlayHead(
-            trunk_dim=cfg.trunk_dim,
-            action_dim=cfg.action_dim,
-            use_hand_after=cfg.uses_hand_after,
-            hand_after_dim=cfg.hand_after_dim,
-        )
+        if cfg.arch_profile in ("unified_v1", "unified_v1_small"):
+            from ddz.nn.unified import RoleTrunk, UnifiedPlayHead
+
+            if cfg.history_id != f"gru{cfg.history_dim}_full" or cfg.play_head != "hand_after_unified_v1":
+                raise ValueError("Unified profiles require matching GRU history and unified play head")
+            self.trunk = RoleTrunk(trunk_in, cfg.trunk_dim, cfg.num_res_blocks)
+            self.play_head = UnifiedPlayHead(cfg.trunk_dim, cfg.action_dim, cfg.hand_after_dim)
+        else:
+            self.trunk = StateTrunk(trunk_in, cfg.trunk_dim, cfg.num_res_blocks)
+            self.play_head = PlayHead(
+                trunk_dim=cfg.trunk_dim,
+                action_dim=cfg.action_dim,
+                use_hand_after=cfg.uses_hand_after,
+                hand_after_dim=cfg.hand_after_dim,
+            )
         self.bid_head = BidHead(trunk_dim=cfg.trunk_dim, hidden_dim=cfg.bid_hidden)
         self.belief_head = BeliefHead(trunk_dim=cfg.trunk_dim, hidden_dim=cfg.belief_hidden)
         self.critic_head = CentralizedCritic(
