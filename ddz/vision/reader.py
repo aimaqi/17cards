@@ -157,10 +157,27 @@ class TableReader:
         if red > .48:
             red = max(red, _score(patch, self.badges[-1][3:19, 7:20]))
         scores[1] = max(scores[1], red)
-        best = int(np.argmax(scores))
+        order = np.argsort(scores)[::-1]
+        best, second = int(order[0]), int(order[1])
         score = scores[best]
-        scores[best] = -1
-        return best if score > .75 and score - max(scores) > .055 else None
+        if score <= .75:
+            return None
+        if score - scores[second] > .055:
+            return best
+        # Rescaled windows soften two-digit badges whose shared border and
+        # tens digit '1' dilute full-tile NCC. Re-check on the aligned digits.
+        _, _, _, (dx, dy) = cv2.minMaxLoc(
+            cv2.matchTemplate(patch, self.badges[best], cv2.TM_CCOEFF_NORMED)
+        )
+        if 10 <= best <= 19 and 10 <= second <= 19:
+            roi = patch[dy+3:dy+19, dx+13:dx+26]
+            sub = sorted(((_score(roi, self.badges[n][3:19, 13:26]), n)
+                          for n in range(10, 20)), reverse=True)
+            return sub[0][1] if sub[0][1] == best and sub[0][0] > .78 and sub[0][0] - sub[1][0] > .08 else None
+        roi = patch[dy+3:dy+19, dx+4:dx+24]
+        sub = sorted(((_score(roi, self.badges[n][3:19, 4:24]), n)
+                      for n in range(21)), reverse=True)
+        return sub[0][1] if sub[0][1] == best and sub[0][0] > .80 and sub[0][0] - sub[1][0] > .08 else None
 
     def _rank(self, image, gray, x, y, height, lift=0, strong=None):
         """Read one rank at the expected centre, allowing for rounding and raised cards."""
@@ -201,20 +218,23 @@ class TableReader:
         return "".join(result)
 
     def _hand(self, image, gray):
-        # The client centres the row, including the full width of its last card.
-        white = _white(image[607:714, 188:1250])
+        # Width = one full card (122 px) + exposed edges (46.15 px each).
+        # Landlord's 20-card row shifts slightly right to clear the left avatar,
+        # so derive count from width and rank centres from the measured left edge.
+        white = _white(image[607:714, 150:1300])
         mask = ((white > 0).mean(axis=0) > .31).astype(np.uint8)[None, :]
         mask = cv2.morphologyEx(mask, cv2.MORPH_CLOSE, np.ones((1, 9), np.uint8))
         runs = cv2.findContours(mask, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)[0]
         if not runs:
             return None
         x, _, width, _ = max(map(cv2.boundingRect, runs), key=lambda rect: rect[2])
-        right = 188 + x + width - 1
-        n = 17 + round((right - 1148) / 23.075)
-        start = 313 + (17-n) * 46.15 / 2
-        if not 1 <= n <= 20 or abs(start - 25 + right - 1436) > 7:
+        left = 150 + x
+        n = 1 + round((width - 122) / 46.15)
+        if not 1 <= n <= 20 or abs(width - (122 + (n - 1) * 46.15)) > 9:
             return None
-        return self._row(image, gray, start, 623, 46.15, n, 41, lift=20)
+        if not 695 <= left + width / 2 <= 765:
+            return None
+        return self._row(image, gray, left + 25.5, 623, 46.15, n, 41, lift=20)
 
     def _play(self, image, gray, seat, strong=None):
         # Width = one full card + the exposed edges of all other cards.

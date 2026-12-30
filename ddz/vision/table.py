@@ -47,10 +47,13 @@ def _compact(counts):
 
 class VisionTable:
     def __init__(self, fps=10):
-        # Badges often update 200-300 ms before the cards land. Only permit
-        # catch-up within this window, never across another loss.
+        # Badges often update 200-300 ms before normal cards land, and up to
+        # ~0.8-1.2 s before straight/bomb/plane animations settle. Allow the
+        # longer window only while the current seat alone dropped cards and
+        # no later player has moved yet.
         self.fps = fps
         self.grace = max(4, round(.55 * fps))
+        self.anim_grace = max(12, round(1.5 * fps))
         self.tracker = PublicTableTracker()
         self.initial = None
         self.previous = None
@@ -273,7 +276,11 @@ class VisionTable:
                         self.crossed.add(skipped)
         if self.ahead or self.crossed or any(n is not None for n in self.loss):
             self.pending += 1
-            if self.pending >= self.grace:
+            other_loss = any(self.loss[i] is not None for i in range(3) if i != seat)
+            anim_only = (not self.ahead and not self.crossed and not other_loss
+                         and self.loss[seat] is not None and self.loss[seat] > 0)
+            limit = self.anim_grace if anim_only else self.grace
+            if self.pending >= limit:
                 lost = next((s for s in (seat, (seat+1) % 3, (seat+2) % 3)
                              if self.loss[s] is not None), None)
                 if lost is not None:

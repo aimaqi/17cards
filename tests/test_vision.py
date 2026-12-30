@@ -19,6 +19,7 @@ from ddz.vision.table import VisionTable
 HAND = "22AKQQ99776663333"
 FIRST = "DX2KKQJJJT9764433"
 VIDEO = Path(__file__).resolve().parents[1] / "cv" / "12月26日 (1).mp4"
+VIDEO_DEC30 = Path(__file__).resolve().parents[1] / "cv" / "12月30日.mp4"
 
 
 def stable(table, **kwargs):
@@ -188,11 +189,50 @@ def test_effects_and_arbitrary_skins_cannot_advance_turn(x):
 def test_badges_cover_every_value_and_reject_empty():
     reader = TableReader()
     gray = np.zeros((810, 1440), np.uint8)
+    scale = 1272 / 1440
     for cx in (293, 1147):
         assert reader._count(gray, cx) is None
         for n, badge in enumerate(reader.badges):
             gray[402:424, cx-14:cx+14] = badge
-            assert reader._count(gray, cx) == (1 if n == 21 else n)
+            expected = 1 if n == 21 else n
+            assert reader._count(gray, cx) == expected
+            if n <= 20:
+                small = cv2.resize(badge, (round(28*scale), round(22*scale)), interpolation=cv2.INTER_AREA)
+                gray[402:424, cx-14:cx+14] = cv2.resize(small, (28, 22), interpolation=cv2.INTER_LINEAR)
+                assert reader._count(gray, cx) == expected
+
+
+def test_landlord_twenty_card_shifted_hand_geometry():
+    reader = TableReader()
+    image = np.zeros((810, 1440, 3), np.uint8)
+    left = 252
+    width = 1000
+    image[607:714, left:left+width] = (245, 245, 245)
+    ranks = "222AKKQQTT9987555333"
+    assert len(ranks) == 20
+    for i, ch in enumerate(ranks):
+        tpl = reader.ranks[41][RANKS.index(ch)]
+        h, w = tpl.shape
+        cx = round(left + 25.5 + 46.15 * i)
+        top = 623 - h // 2
+        image[top:top+h, cx-w//2:cx-w//2+w] = cv2.cvtColor(tpl, cv2.COLOR_GRAY2BGR)
+    gray = cv2.cvtColor(image, cv2.COLOR_BGR2GRAY)
+    assert reader._hand(image, gray) == ranks
+
+
+def test_straight_animation_grace_waits_without_false_stop_then_freezes():
+    table = _playing()
+    # Landlord leads a 5-card straight (animation takes ~0.8 s before cards land).
+    for _ in range(9):
+        table.observe(Reading(hand=HAND, hand_counts=(17, 15, 17)))
+    assert not table.paused and table.tracker.current_seat == 1
+    stable(table, hand=HAND, actions=(None, "87654", None), hand_counts=(17, 15, 17))
+    assert not table.paused and table.tracker.current_seat == 2 and table.tracker.hand_sizes == [17, 15, 17]
+    # If cards never arrive within anim_grace, still freeze cleanly.
+    table2 = _playing()
+    for _ in range(table2.anim_grace + 2):
+        table2.observe(Reading(hand=HAND, hand_counts=(17, 15, 17)))
+    assert table2.paused and table2.tracker.current_seat == 1
 
 
 @pytest.mark.parametrize("seat", [0, 1, 2])
@@ -488,6 +528,34 @@ def test_dec26_video_end_to_end():
     expected = "44 99 QQ AA 8888 p p KKK44 3333 5555 p p TTT77 p p Q A p X D p JJJJ p p 2".split()
     assert [(seat, a.counts) for a, seat in t.hist[6:]] == [
         ((i+1) % 3, tuple(parse_cards_text("" if cards == "p" else cards)))
+        for i, cards in enumerate(expected)
+    ]
+
+
+@pytest.mark.skipif(not VIDEO_DEC30.is_file(), reason="local desktop recording not distributed")
+def test_dec30_video_landlord_end_to_end():
+    """1272x716 scaled recording starting at DOUBLE: 20-card landlord hand, 16-card badges, 0.8s straight."""
+    reader = TableReader()
+    table = VisionTable(fps=10)
+    for cmd in ("start 0 DX222AKKQQT987553", "1", "0", "0"):
+        table.command(cmd)
+    turns = []
+    for seconds, frame in video_frames(str(VIDEO_DEC30), 10):
+        raw = reader.read(frame)
+        table.observe(raw)
+        assert not table.paused and not table.warning, (seconds, table.warning)
+        if table.ready:
+            turns.append((table.tracker.phase, seconds))
+            assert table.tracker.legal_for_me()
+    assert [phase for phase, _ in turns] == [Phase.DOUBLE] + [Phase.PLAY] * 12
+    t = table.tracker
+    assert t.phase == Phase.PLAY and t.hand_sizes == [8, 7, 3]
+    assert np.array_equal(t.bottom, parse_cards_text("T95"))
+    expected = (
+        "7 T K A 2 p p 4443 888T p p 76543 p p 3 8 p J 2 p p 99 p QQ KK p p TT JJ p QQ AA p"
+    ).split()
+    assert [(seat, a.counts) for a, seat in t.hist[6:]] == [
+        (i % 3, tuple(parse_cards_text("" if cards == "p" else cards)))
         for i, cards in enumerate(expected)
     ]
 
