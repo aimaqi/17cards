@@ -8,14 +8,20 @@ import numpy as np
 
 def build(path: str) -> np.ndarray:
     source = cv2.VideoCapture(path)
-    atlas = np.zeros((256, 640), np.uint8)
+    atlas = np.zeros((320, 640), np.uint8)
 
     def sample(second):
         source.set(cv2.CAP_PROP_POS_FRAMES, round(second * 30))
         ok, frame = source.read()
         if not ok or frame.shape[:2] != (1080, 1920):
             raise ValueError("需要原始 1920×1080 30fps 录屏")
-        return cv2.cvtColor(frame[148:958, 84:1524], cv2.COLOR_BGR2GRAY)
+        # Only the window title, bottom and lower table are used. Omit the
+        # rest of the upper UI even from grayscale conversion.
+        window = frame[148:958, 84:1524]
+        gray = np.zeros(window.shape[:2], np.uint8)
+        for y, x in [(slice(5, 27), slice(39, 127)), (slice(300, 760), slice(None))]:
+            gray[y, x] = cv2.cvtColor(window[y, x], cv2.COLOR_BGR2GRAY)
+        return gray
 
     # One example per rank. 5 and 8 occur only in the played cards.
     for t, points in [(10, {'4': 913, 'T': 728, 'J': 590}),
@@ -46,6 +52,24 @@ def build(path: str) -> np.ndarray:
         j = (i % 3) * 162
         k = 128 + (i // 3) * 56
         atlas[k:k+56, j:j+width] = cv2.threshold(gray, 211, 255, cv2.THRESH_BINARY)[1]
+    # Avatar badges, centred at (293,413) and (1147,413). Many values only
+    # appear for one or two frames during dealing. Keep the whole number so
+    # that a partly occluded tens digit cannot be read as a single digit.
+    frames = [150, 159, 160, 162, 473, 165, 176, 182, 184, 185, 186,
+              1470, 192, 205, 206, 1020, 1260, 300, 930, None, 750]
+    badges = atlas[256:278, :616]
+    for n, index in enumerate(frames):
+        if index is None:
+            continue
+        cx = 1147 if n in (16, 18, 20) else 293
+        badges[:, 28*n:28*n+28] = sample(index/30)[402:424, cx-14:cx+14]
+    # 19 is absent. Reuse the tens part of 18 and shift the single 9 right.
+    badges[:, 532:545] = badges[:, 504:517]
+    badges[:, 545:560] = badges[:, 259:274]
+    badges[:, 588:616] = sample(91)[402:424, 1133:1161]  # red last-card badge
+    # Only local action buttons. No countdown skins or digits.
+    for i, (t, x) in enumerate(((31, 500), (47, 772), (24, 981))):
+        atlas[280:320, i*104:(i+1)*104] = sample(t)[495:535, x-52:x+52]
     source.release()
     return atlas
 
@@ -55,5 +79,4 @@ if __name__ == '__main__':
     parser.add_argument('video')
     args = parser.parse_args()
     dest = Path(__file__).resolve().parents[1] / 'ddz/vision/glyphs.png'
-    if not cv2.imwrite(str(dest), build(args.video)):
-        raise OSError(dest)
+    dest.write_bytes(cv2.imencode(".png", build(args.video))[1].tobytes())

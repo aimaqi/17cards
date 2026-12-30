@@ -174,7 +174,7 @@ pytest tests/test_rules.py tests/test_unified.py tests/test_unified_closing.py
 | 手动录牌（CPU 纯策略） | `advisor.bat` | `bash tools/best.sh` |
 | 手动录牌（CUDA 3 秒搜索） | `advisor.bat --gpu-search` | `bash tools/best.sh --gpu-search` |
 | 画面自动读牌（CPU 纯策略） | `advisor_cv.bat` | `bash tools/best.sh --screen` |
-| 画面自动读牌（CUDA 3 秒搜索） | `advisor_cv.bat --gpu-search` | `bash tools/best.sh --screen --gpu-search` |
+| 画面自动读牌（CUDA 3 秒搜索） | `advisor_cv_gpu.bat`（或 `advisor_cv.bat --gpu-search`） | `bash tools/best.sh --screen --gpu-search` |
 
 *(任意命令追加 `--check-model` 可仅检查模型与设备状态后退出；若未配置 `runs/advisor/active.json`，可通过 `DDZ_CHECKPOINT=/path/to/model.pt` 指定权重。)*
 
@@ -185,7 +185,7 @@ pytest tests/test_rules.py tests/test_unified.py tests/test_unified_closing.py
 
 ### Windows 游戏画面自动读牌（`advisor_cv.bat`）
 
-在 Windows 上运行 **`advisor_cv.bat`**（或 `advisor_cv.bat --gpu-search`），等待终端提示「画面识别已开启」后再开始发牌。保持 16:9 游戏窗口完整无遮挡可见，并将终端放在一旁即可。程序仅截取可见窗口做本地识别，不保存截图，也不代点游戏按钮，仅在轮到你操作时于终端输出参考建议。
+在 Windows 上运行 **`advisor_cv.bat`**（CPU 纯策略）或 **`advisor_cv_gpu.bat`**（CUDA 3 秒搜索，等价于 `advisor_cv.bat --gpu-search`），等待终端提示「画面识别已开启」后再开始发牌。保持 16:9 游戏窗口完整无遮挡可见，并将终端放在一旁即可。程序仅截取可见窗口做本地识别，不保存截图，也不代点游戏按钮，仅在轮到你操作时于终端输出参考建议。
 
 ```bash
 # Windows 原生或 WSL2 实时取图（默认每秒采样 10 帧，连续两帧确认）
@@ -205,6 +205,14 @@ python -m ddz.cli.advisor --video "/path/to/replay.mp4"
 | 补录叫/抢地主 | `1` 表示是，`0` 表示否 |
 | 补录底牌或三家加倍（你/下家/上家） | 例如底牌 `744`，加倍 `100` 表示仅你加倍 |
 | 补录某家出牌 | 输入 `QQ`、`TTT77` 等牌面，`p` 表示不出 |
+
+程序不识别倒计时皮肤，也不读取记牌器。叫抢阶段从自己的操作按钮和前面连续的叫抢标签确定首叫座位。出牌时按规则轮转，用自己的手牌、两家头像旁的余牌数字、出牌区的新牌或「不出」标签以及操作按钮交叉核对。换闹钟皮肤无需重建字模。
+
+只有跟牌时连续两帧确认余牌未变，且自己的按钮或后续玩家经过核对的新动作证明轮次已前进，程序才会自动补记漏掉的「不出」。可以连续补两家，日志会标注「自动补录」。旧牌消失、按钮消失或单纯等待都不能证明有人过牌。对手牌面只清晰出现一帧时，还要有两帧确认的等量余牌减少及唯一合法牌型。
+
+余牌数字可能比出牌动画先更新，默认采样率下会留约半秒等牌面。核对期间暂停建议。若仍缺牌或同一座位余牌再次变化，程序会显示「已停录」和缺牌座位。按提示从缺口开始逐手补录，输入 `go` 恢复。也可等下一局的发牌和叫抢按钮，程序会自动重新开始。主动输入 `pause` 后则需手动恢复。
+
+在本地放置原视频 `cv/12月26日 (1).mp4` 后，运行 `python tools/build_vision_templates.py "cv/12月26日 (1).mp4"` 可重建字模。运行 `python -m pytest tests/test_vision.py -v` 可验证回放时序及防错逻辑。没有视频时只跳过依赖录屏的用例。
 
 > 说明：当前视觉识别模板面向普通叫/抢与普通加倍模式（未覆盖超级加倍、明牌等变体）；建议从发牌前开启以完整跟踪出牌历史。
 

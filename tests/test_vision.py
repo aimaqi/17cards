@@ -1,5 +1,7 @@
-"""Screen recognition and event synchronization. Only the last test needs a private MP4."""
+"""Screen recognition and event synchronization. Video tests use a private local MP4."""
+from dataclasses import replace
 from pathlib import Path
+import random
 
 import numpy as np
 import pytest
@@ -8,6 +10,7 @@ cv2 = pytest.importorskip("cv2")
 
 from ddz.env.rules import parse_cards_text
 from ddz.env.types import ActionKind, Phase
+from ddz.env.env import Env
 from ddz.vision.reader import BIDS, DOUBLES, RANKS, Reading, TableReader
 from ddz.vision.source import parse_region, video_frames
 from ddz.vision.table import VisionTable
@@ -167,23 +170,318 @@ def test_region_and_window_validation():
         TableReader((84, 148, 1440, 810)).read(blank)
 
 
+@pytest.mark.parametrize("x", [1017, 425])
+def test_effects_and_arbitrary_skins_cannot_advance_turn(x):
+    reader = TableReader((0, 0, 1440, 810))
+    image = np.zeros((810, 1440, 3), np.uint8)
+    image[340:430, x-50:x+50] = (20, 169, 255)
+    assert reader.read(image).clock is None
+    cv2.circle(image, (x, 384), 33, (0, 120, 255), 5)
+    assert reader.read(image).clock is None
+    for seed in range(4):
+        image[344:424, x-40:x+40] = np.random.default_rng(seed).integers(
+            0, 256, (80, 80, 3), dtype=np.uint8)
+        raw = reader.read(image)
+        assert raw.turn is None and raw.actions == (None, None, None)
+
+
+def test_badges_cover_every_value_and_reject_empty():
+    reader = TableReader()
+    gray = np.zeros((810, 1440), np.uint8)
+    for cx in (293, 1147):
+        assert reader._count(gray, cx) is None
+        for n, badge in enumerate(reader.badges):
+            gray[402:424, cx-14:cx+14] = badge
+            assert reader._count(gray, cx) == (1 if n == 21 else n)
+
+
+@pytest.mark.parametrize("seat", [0, 1, 2])
+def test_pass_inferred_only_after_advancement_with_stable_size(seat):
+    table = _playing()
+    stable(table, clock=2, actions=(None, "44", None), hand_counts=(17, 18, 17))
+    if seat != 2:
+        stable(table, clock=0, actions=(None, "44", "99"), hand_counts=(17, 18, 15))
+    if seat == 1:
+        stable(table, clock=1, actions=("QQ", None, "99"), hand_counts=(15, 18, 15))
+    assert table.tracker.current_seat == seat
+    before = len(table.tracker.hist)
+    counts = tuple(table.tracker.hand_sizes)
+    stable(table, clock=seat, hand_counts=counts)
+    stable(table, clock=(seat+1) % 3)
+    assert len(table.tracker.hist) == before
+    messages = stable(table, clock=(seat+1) % 3, hand_counts=counts)
+    assert len(table.tracker.hist) == before+1
+    assert table.tracker.hist[-1][0].kind == ActionKind.PASS
+    assert "自动补录" in messages[0] and not table.paused
+
+
+def test_missed_lead_and_decreased_counts_never_pass():
+    table = _playing()
+    stable(table, clock=2, hand_counts=(17, 20, 17))
+    assert len(table.tracker.hist) == 6
+    stable(table, clock=2, hand_counts=(17, 18, 17), actions=(None, "44", None))
+    for _ in range(6):
+        stable(table, clock=0, prompt=Phase.PLAY, hand=HAND, hand_counts=(17, 18, 13))
+    assert table.paused and not table.ready and table.tracker.current_seat == 2
+    assert len(table.tracker.hist) == 7
+
+
+def test_clock_wrap_locks_out_even_legal_new_cards_and_restores_on_repair():
+    table = _playing()
+    stable(table, clock=2, hand_counts=(17, 18, 17))
+    stable(table, clock=0, hand_counts=(17, 18, 17))
+    messages = stable(table, clock=1, hand_counts=(17, 18, 17))
+    assert table.paused and "下家" in messages[0]
+    stable(table, clock=2, actions=(None, "55", None), hand_counts=(17, 16, 17))
+    assert len(table.tracker.hist) == 6
+    with pytest.raises(ValueError):
+        table.command("go")
+    table.command("44")
+    table.command("go")
+    stable(table, clock=2, hand_counts=(17, 18, 17))
+    assert not table.paused and table.tracker.hand_sizes == [17, 18, 17]
+    assert table.tracker.hist[-1][0].counts == tuple(parse_cards_text("44"))
+
+
+def test_unknown_counts_and_repeated_drop_freeze_then_fresh_deal_recovers():
+    for counts in ((None, None, None), (17, 18, 17)):
+        table = _playing()
+        stable(table, clock=2, hand_counts=counts)
+        if counts[1] is None:
+            stable(table, clock=1)
+        else:
+            stable(table, clock=2, actions=(None, "5555", None), hand_counts=(17, 16, 17))
+        assert table.paused and len(table.tracker.hist) == 6
+        stable(table, hand=FIRST, covered=True, clock=0, prompt=Phase.CALL)
+        assert not table.paused and table.ready and table.initial == FIRST
+        assert table.tracker.hist == []
+
+
+def test_missing_clock_skin_does_not_allow_a_later_loss_to_fill_the_gap():
+    table = _playing()
+    stable(table, clock=2, actions=(None, "44", None), hand_counts=(17, 18, 17))
+    # The upper player's action is unknown, but our hand has already changed.
+    stable(table, hand_counts=(15, 18, 17))
+    stable(table, hand_counts=(15, 18, 15), actions=(None, None, "AA"))
+    assert table.paused and len(table.tracker.hist) == 7
+
+
+def test_buttons_and_visible_bids_are_enough_to_start_without_a_clock():
+    table = VisionTable()
+    stable(table, hand=HAND, covered=True, prompt=Phase.CALL, actions=(None, "不叫", None))
+    assert table.initial is None and not table.ready
+    stable(table, hand=HAND, covered=True, prompt=Phase.ROB, actions=(None, "叫地主", "不抢"))
+    assert table.ready and table.tracker.first_caller == 1
+    assert table.tracker.bid_log == [(1, 1), (2, 2)]
+
+
+def test_clockless_prompt_does_not_overwrite_a_gap_with_new_cards():
+    table = _playing()
+    stable(table, hand=HAND, hand_counts=(17, 20, 17))
+    stable(table, hand=HAND, prompt=Phase.PLAY, hand_counts=(17, None, 17))
+    assert not table.ready and not table.paused
+    stable(table, hand=HAND, actions=(None, "44", None), hand_counts=(17, 18, 17))
+    assert table.paused and len(table.tracker.hist) == 6
+    stable(table, hand=FIRST, covered=True, prompt=Phase.CALL, actions=(None, None, "不叫"))
+    assert table.ready and not table.paused and table.tracker.first_caller == 2
+
+
+def test_clockless_advice_waits_for_badge_and_accepts_hidden_own_play():
+    table = _playing()
+    stable(table, hand=HAND, actions=(None, "44", None), hand_counts=(17, 18, 17))
+    stable(table, hand=HAND, prompt=Phase.PLAY, actions=(None, "44", "99"),
+           hand_counts=(17, None, 15))
+    assert not table.ready and not table.paused
+    table.observe(Reading(hand=HAND, prompt=Phase.PLAY, hand_counts=(17, 18, 15)))
+    assert table.ready
+    after = HAND.replace("QQ", "")
+    stable(table, hand=after, hand_counts=(15, 18, 15))
+    assert table.tracker.current_seat == 0
+    table.observe(Reading(hand=after, hand_counts=(15, 18, 15)))
+    assert table.tracker.hist[-1][0].counts == tuple(parse_cards_text("QQ"))
+
+
+def test_clockless_pass_for_each_seat_and_immediate_advice():
+    table = _playing()
+    stable(table, hand=HAND, actions=(None, "44", None), hand_counts=(17, 18, 17))
+    # Upper player passed. The buttons and both unchanged counts confirm it.
+    log = stable(table, hand=HAND, prompt=Phase.PLAY, hand_counts=(17, 18, 17))
+    assert table.ready and "上家 不出" in log[0] and "自动补录" in log[0]
+    # Our buttons disappearing or a flash hiding the old cards is insufficient.
+    for _ in range(4):
+        stable(table, hand=HAND, hand_counts=(17, 18, 17))
+    assert table.tracker.current_seat == 0 and not table.paused
+    log = stable(table, hand=HAND, actions=(None, "55", None), hand_counts=(17, 16, 17))
+    assert "你 不出" in log[0] and "自动补录" in log[0] and log[1] == "下家 55"
+    stable(table, hand=HAND, prompt=Phase.PLAY, actions=(None, "55", "TT"),
+           hand_counts=(17, 16, 15))
+    after = HAND.replace("QQ", "")
+    stable(table, hand=after, actions=("QQ", None, "TT"), hand_counts=(15, 16, 15))
+    log = stable(table, hand=after, prompt=Phase.PLAY, actions=(None, None, "AA"),
+                 hand_counts=(15, 16, 13))
+    assert "下家 不出" in log[0] and "自动补录" in log[0]
+    assert table.ready and table.tracker.hand_sizes == [15, 16, 13]
+
+
+def test_two_missing_passes_same_lead_requires_a_new_play_area_and_count_drop():
+    table = _playing()
+    stable(table, hand=HAND, actions=(None, "4", None), hand_counts=(17, 19, 17))
+    # An effect hides and then restores the previous card without a loss.
+    stable(table, hand=HAND, hand_counts=(17, 19, 17))
+    stable(table, hand=HAND, actions=(None, "4", None), hand_counts=(17, 19, 17))
+    assert len(table.tracker.hist) == 7
+    stable(table, hand=HAND, hand_counts=(17, 19, 17))
+    log = stable(table, hand=HAND, actions=(None, "4", None), hand_counts=(17, 18, 17))
+    assert sum("自动补录" in msg for msg in log) == 2 and log[-1] == "下家 4"
+    assert [s for _, s in table.tracker.hist[6:]] == [1, 2, 0, 1]
+    table.command("undo")
+    assert len(table.tracker.hist) == 9 and table.tracker.table_owner == -1
+
+
+@pytest.mark.parametrize("cards,remaining,upper", [("34", 16, 17), ("55", 15, 17),
+                                                    ("55", 16, None), ("55", 16, 16)])
+def test_clockless_inconsistent_chain_commits_nothing(cards, remaining, upper):
+    table = _playing()
+    stable(table, hand=HAND, actions=(None, "44", None), hand_counts=(17, 18, 17))
+    before = list(table.tracker.hist)
+    for _ in range(5):
+        stable(table, hand=HAND, actions=(None, cards, None), hand_counts=(17, remaining, upper))
+    assert table.paused and table.tracker.hist == before
+    assert table.tracker.current_seat == 2 and table.tracker.table_owner == 1
+
+
+def test_clockless_gap_blocks_next_round_and_allows_manual_recovery():
+    table = _playing()
+    stable(table, hand=HAND, hand_counts=(17, 18, 17))
+    stable(table, hand=HAND, hand_counts=(17, 16, 17), actions=(None, "5555", None))
+    assert table.paused and table.repair == 6
+    with pytest.raises(ValueError):
+        table.command("go")
+    table.command("44")
+    table.command("p")
+    table.command("p")
+    table.command("go")
+    stable(table, hand=HAND, hand_counts=(17, 16, 17), actions=(None, "55", None))
+    assert not table.paused and table.tracker.hand_sizes == [17, 16, 17]
+    assert table.tracker.current_seat == 2 and len(table.tracker.hist) == 10
+
+
+def test_clockless_manual_ahead_of_display_and_late_animation():
+    table = _playing()
+    table.command("44")
+    for _ in range(8):
+        stable(table, hand=HAND, hand_counts=(17, 20, 17))
+    stable(table, hand=HAND, actions=(None, "44", None), hand_counts=(17, 18, 17))
+    assert not table.manual and not table.paused
+    stable(table, hand=HAND, hand_counts=(17, 18, 15))
+    stable(table, hand=HAND, prompt=Phase.PLAY, hand_counts=(17, 18, 15))
+    assert not table.ready and not table.paused
+    stable(table, hand=HAND, prompt=Phase.PLAY, hand_counts=(17, 18, 15),
+           actions=(None, "44", "99"))
+    assert table.ready and not table.paused and len(table.tracker.hist) == 8
+
+
+def test_video_loss_during_gap_and_repair_validation():
+    table = _playing()
+    stable(table, clock=2, hand_counts=(17, 18, 17))
+    for _ in range(10):
+        table.observe(None)
+    assert table.paused
+    with pytest.raises(ValueError, match="2 张"):
+        table.command("4")
+    table.command("44")
+    table.command("go")
+    stable(table, clock=0, prompt=Phase.PLAY, hand=HAND, hand_counts=(17, 18, 15),
+           actions=(None, "44", "99"))
+    assert table.ready and table.tracker.hand_sizes == [17, 18, 15]
+
+
+def test_transient_count_drop_does_not_force_repair():
+    table = _playing()
+    stable(table, clock=1, hand_counts=(17, 18, 17))
+    for _ in range(6):
+        stable(table, clock=1, hand_counts=(17, 20, 17))
+    assert not table.paused and not table.pending and len(table.tracker.hist) == 6
+
+
+def test_delayed_label_and_early_manual_entry():
+    table = _playing()
+    for _ in range(4):
+        table.observe(Reading(clock=2, hand_counts=(17, 18, 17)))
+    stable(table, clock=2, actions=(None, "44", None), hand_counts=(17, 18, 17))
+    assert table.tracker.current_seat == 2 and not table.paused
+    table.command("99")
+    for _ in range(10):
+        stable(table, clock=2, hand_counts=(17, 18, 17))
+    assert not table.paused and len(table.tracker.hist) == 8
+    stable(table, hand=HAND, prompt=Phase.PLAY, clock=0, hand_counts=(17, 18, 15),
+           actions=(None, "44", "99"))
+    assert table.ready and not table.paused and len(table.tracker.hist) == 8
+
+
+@pytest.mark.parametrize("cards,count,strong,accepted", [
+    ("44", 18, True, True), ("44", 18, False, False), ("4", 18, True, False),
+    ("44", None, True, False), ("34", 18, True, False)])
+def test_single_frame_play_requires_independent_evidence_and_legality(cards, count, strong, accepted):
+    table = _playing()
+    counts = (17, count, 17)
+    table.observe(Reading(clock=2, hand_counts=counts, actions=(None, cards, None),
+                          strong_play=(False, strong, False)))
+    table.observe(Reading(clock=2, hand_counts=counts))
+    assert (table.tracker.current_seat == 2) == accepted
+
+
 @pytest.mark.skipif(not VIDEO.is_file(), reason="local desktop recording not distributed")
 def test_dec26_video_end_to_end():
     reader = TableReader()
     table = VisionTable()
-    turns, starts = [], []
+    hidden = VisionTable()
+    repairs = 0
+    turns, starts, seen_counts = [], [], [set(), set(), set()]
+    # Badge changes precede cards landing by several frames. Check the
+    # independent visual timeline as well as the committed action history.
+    changes = {
+        1: [(26, 20), (28, 18), (41.2, 16), (56.9, 12), (69.2, 7), (75.5, 6),
+            (83.4, 5), (87.6, 1), (92.9, 0)],
+        2: [(26, 17), (30.1, 15), (45.2, 11), (50.5, 6), (78.4, 5), (85.4, 4)],
+    }
     for seconds, frame in video_frames(str(VIDEO), 10):
         old = table.initial
-        table.observe(reader.read(frame))
+        raw = reader.read(frame)
+        table.observe(raw)
+        blind = replace(raw, clock=None, actions=tuple(None if a == "p" else a
+                                                      for a in raw.actions)) if raw else None
+        repairs += sum("自动补录" in msg for msg in hidden.observe(blind))
+        assert not hidden.warning and not hidden.paused, (seconds, hidden.warning)
+        assert hidden.ready == table.ready
+        if hidden.ready:
+            assert hidden.tracker.hist == table.tracker.hist
+        assert not table.paused and not table.warning, (seconds, table.warning)
+        if 45.5 <= seconds <= 46.8:
+            assert raw.clock != 1
+        if 26 <= seconds < 93.3:
+            for seat in (1, 2):
+                visible = raw.hand_counts[seat]
+                if visible is None:
+                    continue
+                timeline = changes[seat]
+                when, expected = next((t, n) for t, n in reversed(timeline) if seconds >= t)
+                assert visible == expected, (seconds, seat, visible)
+                seen_counts[seat].add(visible)
+                if seconds - when >= .45 or table.ready:
+                    assert visible == table.tracker.hand_sizes[seat]
         if table.initial and old != table.initial:
             starts.append(table.initial)
         if table.ready:
             turns.append((table.tracker.phase, seconds))
             assert table.tracker.legal_for_me()
     assert starts == [FIRST, HAND]
+    for seat in (1, 2):
+        assert seen_counts[seat] == {n for _, n in changes[seat]}
     assert [phase for phase, _ in turns] == [Phase.CALL, Phase.ROB, Phase.DOUBLE] + [Phase.PLAY]*8
     assert 21 <= turns[1][1] < 21.6
     t = table.tracker
+    assert repairs == 10 and hidden.tracker.hist == t.hist
     assert t.phase == Phase.DONE and t.hand_sizes == [11, 0, 4]
     assert t.bid_log == [(1, 1), (2, 2), (0, 2)] and t.double_mult == [1, 1, 1]
     assert np.array_equal(t.bottom, parse_cards_text("744"))
@@ -211,3 +509,103 @@ def test_threaded_stdin_commands_nonblocking(monkeypatch):
             time.sleep(0.01)
     assert got == ["pause", "go", "exit"]
     assert reader.poll() is None
+
+
+def simulate_deal(seed, drop_rate, table_type=VisionTable, *, clockless=True, hide_passes=False):
+    """Feed a seeded legal game as public frames. No manual repair or private cards."""
+    def compact(counts):
+        return "".join(rank * int(n) for rank, n in zip("3456789TJQKA2XD", counts))[::-1]
+
+    game = Env()
+    first, = game.reset(seed, "classic_rob_v1")
+    rng, noise = random.Random(seed), random.Random(1000000 + seed)
+    hand = compact(game.hand_of(0))
+    for kind in (ActionKind.CALL, ActionKind.NO_ROB, ActionKind.NO_ROB):
+        s, = game.pending()
+        game.step({s: next(a for a in game.legal(s) if a.kind == kind)})
+    bottom = compact(game.public_bottom)
+    game.step({s: next(a for a in game.legal(s) if a.kind == ActionKind.NO_DOUBLE)
+               for s in game.pending()})
+    table = table_type()
+    for cmd in (f"start {first} {hand}", "1", "0", "0", bottom, "000"):
+        table.command(cmd)
+    expected, labels = [], [None]*3
+    recovered = wrong = advised = false_stops = 0
+    lost_cards, lost_passes = set(), set()
+
+    def feed(clock, strong=False):
+        nonlocal advised, recovered, wrong, false_stops
+        frame = Reading(hand=compact(game.hand_of(0)) or None,
+                        clock=None if clockless and clock != 0 else clock,
+                        prompt=Phase.PLAY if clock == 0 else None, actions=tuple(labels),
+                        hand_counts=tuple(game.hand_size(i) for i in range(3)),
+                        strong_play=tuple(strong and i == actor for i in range(3)))
+        start = len(table.tracker.hist) - 6
+        table.observe(frame)
+        # Count only correctly restored passes whose caption was absent or
+        # visible for one frame, never a re-confirmed, fully visible label.
+        for i, event in enumerate(table.tracker.hist[6+start:], start):
+            recovered += int(i in lost_passes and event == expected[i])
+        if table.ready:
+            advised += 1
+            wrong += int(table.tracker.hist[6:] != expected or clock != 0)
+        if table.paused:
+            false_stops += int(not any(i >= len(table.tracker.hist)-6 for i in lost_cards))
+
+    actor = first
+    feed(first)
+    feed(first)
+    while game.phase != Phase.DONE and not table.paused:
+        actor, = game.pending()
+        legal = game.legal(actor)
+        # The screen cannot encode which declaration was chosen for an
+        # ambiguous airplane. Draw only hands with a unique declaration.
+        action = rng.choice(legal)
+        if sum(a.counts == action.counts for a in legal) > 1:
+            action = next(a for a in legal if sum(b.counts == a.counts for b in legal) == 1)
+        game.step({actor: action})
+        expected.append((action, actor))
+        clock = None if game.phase == Phase.DONE else (actor + 1) % 3
+        if clock is not None:
+            labels[clock] = None
+        text = compact(action.counts) or "p"
+        miss, fast = noise.random() < drop_rate, noise.random() < .20 and drop_rate > 0
+        miss |= hide_passes and text == "p"
+        if (miss or fast) and text == "p":
+            lost_passes.add(len(expected)-1)
+        if miss and text != "p":
+            lost_cards.add(len(expected)-1)
+        labels[actor] = None if miss else text
+        # Fast plays expose a single clear frame before the animation.
+        for i in range(2 if fast else 4):
+            if i and fast:
+                labels[actor] = None
+            feed(clock, strong=not miss and text != "p")
+            if table.paused:
+                break
+    for _ in range(8):
+        if table.paused or table.tracker.phase == Phase.DONE:
+            break
+        feed(None)
+    wrong_history = int(table.tracker.hist[6:] != expected[:len(table.tracker.hist)-6])
+    return (len(lost_passes), recovered, advised, wrong, wrong_history, false_stops, int(table.paused),
+            int(table.tracker.phase == Phase.DONE and table.tracker.hist[6:] == expected))
+
+
+@pytest.mark.parametrize("seed", [0, 1, 2, 3, 27, 34])
+def test_seeded_legal_deal(seed):
+    result = simulate_deal(seed, 0)
+    assert result[3:] == (0, 0, 0, 0, 1)
+
+
+@pytest.mark.parametrize("seed", [0, 12, 27, 50])
+def test_entire_legal_deal_without_countdowns_or_pass_labels(seed):
+    result = simulate_deal(seed, 0, hide_passes=True)
+    assert result[0] == result[1] > 0 and result[3:] == (0, 0, 0, 0, 1)
+
+
+@pytest.mark.parametrize("seed", [4, 7, 29, 54])
+def test_fast_legal_deal_with_dropped_labels(seed):
+    result = simulate_deal(seed, .03)
+    assert result[3:6] == (0, 0, 0)
+    assert result[6] + result[7] == 1

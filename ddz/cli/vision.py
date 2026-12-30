@@ -61,7 +61,7 @@ def run_vision(args, analyze, full_history, format_action):
     reader = TableReader((0, 0, *region[2:]) if args.screen and region else region)
     source = (screen_frames(region, args.vision_fps) if args.screen
               else video_frames(args.video, args.vision_fps))
-    table = VisionTable()
+    table = VisionTable(fps=args.vision_fps)
     print("画面识别已开启，等待发牌。右侧为下家，左侧为上家。T=10，X=小王，D=大王。")
     if args.screen:
         print("只显示建议，请在游戏中实际操作。pause 暂停，undo 撤回，go 恢复，reset 重置，exit 退出。")
@@ -81,7 +81,8 @@ def run_vision(args, analyze, full_history, format_action):
                     print(prefix, table.command(line), flush=True)
                 except ValueError as exc:
                     print(prefix, exc, flush=True)
-            if table.paused:
+            # A gap freezes this deal, but keep looking for the next auction.
+            if table.paused and table.repair is None:
                 continue
             start = time.perf_counter()
             raw = reader.read(frame) if frame is not None else None
@@ -94,7 +95,7 @@ def run_vision(args, analyze, full_history, format_action):
             warning = ""
             if not raw:
                 warning = "未找到牌桌，请显示完整的欢乐斗地主窗口，或指定 --region"
-            elif table.warning:
+            elif table.warning and not table.paused:
                 warning = f"{table.warning}  {table.waiting()}"
             if warning != pending:
                 pending, since, printed = warning, seconds, ""

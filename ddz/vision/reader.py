@@ -26,6 +26,19 @@ class Reading:
     clock: int | None = None
     # Seat 0 is at the bottom, 1 on the right, 2 on the left.
     actions: tuple[str | None, ...] = (None, None, None)
+    hand_counts: tuple[int | None, ...] = (None, None, None)
+    strong_play: tuple[bool, ...] = (False, False, False)
+
+    def count(self, seat):
+        if seat == 0 and self.hand is not None:
+            return len(self.hand)
+        return self.hand_counts[seat]
+
+    @property
+    def turn(self):
+        # A local button identifies seat 0 even with no countdown signal.
+        # Other producers may supply a trusted turn explicitly.
+        return 0 if self.prompt is not None else self.clock
 
 
 def _score(image: np.ndarray, template: np.ndarray) -> float:
@@ -46,16 +59,17 @@ def _orange(image, x, y):
 
 def _prompt(image, gray, buttons, covered):
     # The two auction buttons are at identical positions, with one different character.
-    if covered and _orange(image, 720, 515) > .45 and _orange(image, 553, 515) > .36:
-        scores = [_score(gray[490:544, 518:570], template) for template in buttons]
+    if covered and _orange(image, 553, 515) > .36:
+        scores = [_score(gray[490:544, 518:570], template) for template in buttons[:2]]
         if max(scores) > .53 and abs(scores[0] - scores[1]) > .08:
             return Phase(int(np.argmax(scores)))
     if not covered:
         blue = _fraction(image[489:544, 694:1050], (193, 70, 40), (255, 211, 188))
         if blue > .12:
-            if _orange(image, 845, 515) > .5 and _orange(image, 460, 515) > .37:
+            if _score(gray[488:542, 915:1047], buttons[4]) > .64:
                 return Phase.DOUBLE
-            if max(_orange(image, x, 515) for x in (500, 575, 636, 720)) > .42:
+            if (_score(gray[488:542, 420:668], buttons[2]) > .64
+                    or _score(gray[488:542, 706:838], buttons[3]) > .64):
                 return Phase.PLAY
     return None
 
@@ -64,11 +78,14 @@ class TableReader:
     """Normalize a desktop recording or cropped window, then read independent fields."""
 
     def __init__(self, region: Rect | None = None):
-        atlas = cv2.imread(str(Path(__file__).with_name("glyphs.png")), cv2.IMREAD_GRAYSCALE)
-        if atlas is None:
+        data = Path(__file__).with_name("glyphs.png").read_bytes()
+        atlas = cv2.imdecode(np.frombuffer(data, np.uint8), cv2.IMREAD_GRAYSCALE)
+        if atlas is None or atlas.shape != (320, 640):
             raise RuntimeError("缺少 ddz/vision/glyphs.png")
+        self.badges = np.split(atlas[256:278, :616], 22, axis=1)
         self.title = atlas[:22, 550:630]
-        self.buttons = (atlas[80:120, :40], atlas[80:120, 40:80])
+        self.buttons = (atlas[80:120, :40], atlas[80:120, 40:80],
+                        *np.split(atlas[280:320, :312], 3, axis=1))
         call, no_rob, no_call = np.split(atlas[128:184, :486], 3, axis=1)
         no_double = atlas[184:240, 162:324]
         self.words = {
@@ -128,7 +145,24 @@ class TableReader:
                     return candidate
         return None
 
-    def _rank(self, image, gray, x, y, height, lift=0):
+    def _count(self, gray, cx):
+        # Exactly the small badge beside the avatar, never the top UI.
+        patch = gray[400:426, cx-16:cx+16]
+        if int(patch.max()) - int(patch.min()) < 45:
+            return None
+        scores = [_score(patch, tile) for tile in self.badges]
+        # The red warning badge pulses. Check the smaller numeral separately
+        # when the outline is lit up, but require both parts of that skin.
+        red = scores.pop()
+        if red > .48:
+            red = max(red, _score(patch, self.badges[-1][3:19, 7:20]))
+        scores[1] = max(scores[1], red)
+        best = int(np.argmax(scores))
+        score = scores[best]
+        scores[best] = -1
+        return best if score > .75 and score - max(scores) > .055 else None
+
+    def _rank(self, image, gray, x, y, height, lift=0, strong=None):
         """Read one rank at the expected centre, allowing for rounding and raised cards."""
         x, y = round(x), round(y)
         templates = self.ranks[height]
@@ -141,6 +175,8 @@ class TableReader:
         confidence = scores[best]
         scores[best] = -1
         if confidence >= (.60 if height == 19 else .69) and confidence - max(scores) > .055:
+            if strong is not None:
+                strong.append(confidence >= .84 and confidence - max(scores) >= .11)
             return RANKS[best]
         # Vertical lettering is narrower than a normal rank. Check colour only
         # after a shape match, so a red heart cannot be mistaken for a joker.
@@ -148,15 +184,17 @@ class TableReader:
         area = gray[top-lift:top+joker.shape[0]+2*pad+3, left:left+w+2*pad]
         _, score, _, (dx, dy) = cv2.minMaxLoc(cv2.matchTemplate(area, joker, cv2.TM_CCOEFF_NORMED))
         if score > .60 and score > confidence:
+            if strong is not None:
+                strong.append(score >= .80 and score - confidence >= .12)
             sx, sy = left + dx, top - lift + dy
             ink = image[sy:sy+joker.shape[0], sx:sx+joker.shape[1]]
             return "D" if float(ink[:, :, 2].mean() - ink[:, :, 0].mean()) > 24 else "X"
         return None
 
-    def _row(self, image, gray, x, y, step, n, height, lift=0):
+    def _row(self, image, gray, x, y, step, n, height, lift=0, strong=None):
         result = []
         for i in range(n):
-            rank = self._rank(image, gray, x + step * i, y, height, lift)
+            rank = self._rank(image, gray, x + step * i, y, height, lift, strong)
             if not rank:
                 return None  # never shorten a combination because one card was missed
             result.append(rank)
@@ -178,7 +216,7 @@ class TableReader:
             return None
         return self._row(image, gray, start, 623, 46.15, n, 41, lift=20)
 
-    def _play(self, image, gray, seat):
+    def _play(self, image, gray, seat, strong=None):
         # Width = one full card + the exposed edges of all other cards.
         top = 433 if seat == 0 else 329
         band = _white(image[top:top+108, 339:1103])
@@ -193,7 +231,7 @@ class TableReader:
             step = 34 if seat == 0 else 35.7
             n = 1 + round((width - 82) / step)
             if 1 <= n <= 20 and abs(width - 82 - (n-1)*step) < 9:
-                return self._row(image, gray, x+17, top+27, step, n, 35)
+                return self._row(image, gray, x+17, top+27, step, n, 35, strong=strong)
         return None
 
     def _word(self, gray, seat):
@@ -222,23 +260,21 @@ class TableReader:
         image = self._window(frame)
         if image is None:
             return None
-        gray = cv2.cvtColor(image, cv2.COLOR_BGR2GRAY)
+        gray = np.empty(SIZE[::-1], np.uint8)
+        gray[300:] = cv2.cvtColor(image[300:], cv2.COLOR_BGR2GRAY)
         back = image[67:102, 686:754]
         covered = _fraction(back, (100, 65, 20), (255, 175, 140)) > .70
         bottom = None
         if not covered and cv2.countNonZero(_white(back)) > 1200:
+            gray[55:110, 670:770] = cv2.cvtColor(image[55:110, 670:770], cv2.COLOR_BGR2GRAY)
             bottom = self._row(image, gray, 694, 77, 21.3, 3, 19)
         prompt = _prompt(image, gray, self.buttons, covered)
-        actions = []
+        actions, strong = [], []
         for seat in range(3):
-            action = None if covered else self._play(image, gray, seat)
+            matches = []
+            action = None if covered else self._play(image, gray, seat, matches)
+            strong.append(bool(action and matches and all(matches)))
             actions.append(action or self._word(gray, seat))
-        clock = None
-        if prompt is not None:
-            clock = 0
-        else:
-            for seat, x in ((1, 1017), (2, 425)):
-                if not actions[seat] and _orange(image, x, 384) > .38:
-                    clock = seat
-                    break
-        return Reading(self._hand(image, gray), bottom, covered, prompt, clock, tuple(actions))
+        hand = self._hand(image, gray)
+        counts = (len(hand) if hand else None, self._count(gray, 1147), self._count(gray, 293))
+        return Reading(hand, bottom, covered, prompt, None, tuple(actions), counts, tuple(strong))

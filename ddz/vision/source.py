@@ -54,7 +54,7 @@ def capture_command(region):
     shell = shutil.which("powershell.exe")
     if not shell:
         raise OSError("找不到 Windows PowerShell，请在 Windows 或支持 Windows 互操作的 WSL2 中启动")
-    script = Path(__file__).with_name("capture.ps1").read_text(encoding="ascii")
+    script = Path(__file__).with_name("capture.ps1").read_text(encoding="utf-8")
     coords = ",".join(map(str, region or (0, 0, 0, 0)))
     return [shell, "-NoProfile", "-NonInteractive", "-Command", script + f"\n[TableCapture]::Run({coords})"]
 
