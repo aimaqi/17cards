@@ -132,9 +132,15 @@ pytest tests/test_rules.py tests/test_unified.py tests/test_unified_closing.py
 - **方式 B（配置为默认推荐版并开启 `forced_v1` 确定性收尾，支持直接双击 `advisor.bat` / `advisor_cv.bat`）**：
   1. 将下载的 `ddz-p6-5-8h-policy.pt` 放入 `runs/advisor/` 并以其完整 SHA-256 命名：
      ```bash
+     # Linux / WSL
      mkdir -p runs/advisor
      cp /path/to/ddz-p6-5-8h-policy.pt \
        runs/advisor/5e482dc6c5d3651cd63e7d4993c0836e9cb3b837c0aa0c12bae4954bc14380be.pt
+     ```
+     ```bat
+     :: Windows
+     mkdir runs\advisor
+     copy C:\path\to\ddz-p6-5-8h-policy.pt runs\advisor\5e482dc6c5d3651cd63e7d4993c0836e9cb3b837c0aa0c12bae4954bc14380be.pt
      ```
   2. 新建 `runs/advisor/active.json`：
      ```json
